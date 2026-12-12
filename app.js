@@ -294,6 +294,9 @@ async function handleMsg(m) {
     case 'st': {
       const first = !S.status;
       S.status = m;
+      // The tracker has reps this phone never received (e.g. the app was in the background while you
+      // filmed the set: Bluetooth stayed up but the live messages were lost) -> fetch them from its log.
+      if (!first && real() && m.last > S.maxSeen && !S.syncing && !m.sync && Date.now() - (S.lastSyncReq || 0) > 4000) requestSync();
       if (first) await fixTimestamps();
       renderTop(); renderTiles(); if (isView('device')) renderDevice();
       break;
@@ -369,6 +372,7 @@ function sendLift() {
 }
 function requestSync() {
   if (!S.link || S.linkState !== 'on') return;
+  S.lastSyncReq = Date.now();
   S.link.send({ c: 'sync', after: S.link instanceof DemoLink ? 0 : S.settings.cursor || 0 });
 }
 
@@ -830,5 +834,7 @@ async function init() {
   requestAnimationFrame(drawLive); requestAnimationFrame(playerTick);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (new URLSearchParams(location.search).has('demo')) connect(true);
+  // back from the camera / another app: catch up on anything recorded meanwhile
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && real()) requestSync(); });
 }
 init();

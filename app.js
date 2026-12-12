@@ -10,9 +10,22 @@ const TX  = '8c3f0003-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // tracker -> app (notify)
 // Starting RPE-model values per lift (README 2.6). mvt: m/s at 1RM, d: m/s lost per rep, k: m/s per %1RM
 const DEFAULT_LIFTS = [
   { name: 'squat',    mvt: 0.30, d: 0.035, k: 0.0137 },
-  { name: 'bench',    mvt: 0.17, d: 0.040, k: 0.0158 },
+  { name: 'bench',    mvt: 0.17, d: 0.040, k: 0.0150 },
   { name: 'deadlift', mvt: 0.15, d: 0.030, k: 0.0125 },
 ];
+
+// Starting values for any lift name -- same table and matching order as firmware rpe.h liftDefaults()
+const NAME_DEFAULTS = [
+  ['bench', 0.17, 0.0150], ['chest', 0.17, 0.0150], ['front', 0.28, 0.0135],
+  ['squat', 0.30, 0.0137], ['leg', 0.30, 0.0137],
+  ['dead', 0.15, 0.0125], ['sumo', 0.15, 0.0125], ['rdl', 0.15, 0.0125],
+  ['thrust', 0.25, 0.0120], ['row', 0.45, 0.0110], ['ohp', 0.19, 0.0130],
+  ['overhead', 0.19, 0.0130], ['press', 0.19, 0.0130],
+];
+function liftDefaults(name) {
+  const n = name.toLowerCase(), hit = NAME_DEFAULTS.find(([key]) => n.includes(key));
+  return { mvt: hit ? hit[1] : 0.30, k: hit ? hit[2] : 0.0137, d: 0.035, cal: false };
+}
 
 const $ = (id) => document.getElementById(id);
 const fmt = (x, n = 2) => (x == null || isNaN(x) ? '–' : Number(x).toFixed(n));
@@ -101,20 +114,31 @@ const effLoad = (r) => (r.loadEdit != null ? r.loadEdit : r.load);
  *  RPE model -- identical to firmware rpe.h
  *    RIR = (v - MVT) / d,  RPE = 10 - RIR  (5..10, nearest 0.5)
  * ===================================================================== */
-function perRepLoss(p, load, e1rm) {
-  if (p.cal || !(load > 0) || !(e1rm > 0) || load >= e1rm) return p.d;
-  const pct = load / e1rm;
-  const v1 = p.mvt + p.k * (1 - pct) * 100;          // expected first-rep velocity
-  const maxReps = 30 * (e1rm / load - 1);             // Epley, inverted
-  if (maxReps < 2) return p.d;
-  return Math.min(0.15, Math.max(0.01, (v1 - p.mvt) / (maxReps - 1)));
+function perRepLoss(p) {
+  if (p.cal || !(p.k > 0)) return p.d;
+  return 2.78 * p.k;                                   // Brzycki: 2.78 %1RM per rep x m/s per %1RM
 }
-function estRpe(v, liftName, load, e1rm) {
+// vRef = fastest of the last 3 earlier reps in the set, gaps = how many reps ago (blends in this set's own slowdown)
+function estRpe(v, liftName, vRef = 0, gaps = 0) {
   const p = liftCfg(liftName);
-  const rpe = 10 - (v - p.mvt) / perRepLoss(p, load, e1rm);
-  return Math.round(Math.min(10, Math.max(5, rpe)) * 2) / 2;
+  let d = perRepLoss(p);
+  if (!(d > 0.005)) d = 0.035;
+  if (gaps >= 2 && vRef > v) {
+    const dObs = Math.min(0.15, Math.max(0.01, (vRef - v) / gaps));
+    const prior = p.cal ? 8 : 4;                       // the prior counts as this many reps
+    d = (prior * d + gaps * dObs) / (prior + gaps);
+  }
+  let rpe = 10 - (v - p.mvt) / d;
+  if (!(rpe >= 5)) rpe = 5;
+  if (rpe > 10) rpe = 10;
+  return Math.round(rpe * 2) / 2;
 }
-const repRpe = (r) => estRpe(r.mcv, effLift(r), effLoad(r), liftCfg(effLift(r)).e1rm || r.e1rm);
+function repRpe(r) {                                  // same inputs the tracker uses (rpe.h / onRep)
+  const set = setReps(r.boot, r.set, r.demo), i = set.findIndex((x) => x.key === r.key);
+  let vRef = 0, gaps = 0;
+  for (let g = 1; g <= 3 && i - g >= 0; g++) if (set[i - g].mcv > vRef) { vRef = set[i - g].mcv; gaps = g; }
+  return estRpe(r.mcv, effLift(r), vRef, gaps);
+}
 
 // Fit MVT and d from reps where you logged an actual RPE:  v = MVT + d * RIR  (least squares)
 function calibrate(liftName) {
@@ -493,7 +517,7 @@ function renderLifts() {
         if (res.ok) toast(`${L.name}: MVT ${res.mvt} m/s, d ${res.d} m/s per rep (from ${res.n} reps)`, 4500);
         else toast(res.bad ? 'Those RPEs don\'t fit a clear trend yet — log a wider range (e.g. RPE 6 to 10).' : `Need at least 3 reps with actual RPE at 2+ different RPEs (have ${res.n}).`, 4500);
       } else if (b.dataset.a === 'reset') {
-        const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || DEFAULT_LIFTS[0];
+        const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
         Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false });
       } else if (b.dataset.a === 'rm') {
         S.settings.lifts.splice(+row.dataset.i, 1);
@@ -736,7 +760,7 @@ function wire() {
   $('btnAddLift').onclick = async () => {
     const name = $('newLiftName').value.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').slice(0, 22);
     if (!name || S.settings.lifts.some((l) => l.name === name)) return;
-    S.settings.lifts.push({ name, mvt: 0.25, d: 0.035, k: 0.0137 });
+    S.settings.lifts.push({ name, ...liftDefaults(name) });
     $('newLiftName').value = ''; await saveSettings(); renderLifts(); renderLiftSelects();
   };
 

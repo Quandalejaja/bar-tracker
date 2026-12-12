@@ -268,7 +268,28 @@ class DemoLink {
 /* =====================================================================
  *  Messages from the tracker
  * ===================================================================== */
+// If the tracker's memory was wiped (reflashed with "erase flash", or a different tracker), its rep ids,
+// boot and session numbers restart at 1: below this phone's sync cursor, and clashing with reps already
+// stored here. Each such reset starts a new "generation": cursor back to 0, and its boot/session numbers
+// are offset so old and new reps never share a key.
+const GEN_OFF = 100000;
+const real = () => S.link && !(S.link instanceof DemoLink);
+
 async function handleMsg(m) {
+  if (m.t === 'st' && !S.status && real()) {          // first status after connecting: sync from here
+    if (m.last < (S.settings.cursor || 0)) {
+      S.settings.gen = (S.settings.gen || 0) + 1;
+      S.settings.cursor = 0; S.maxSeen = 0;
+      await saveSettings();
+      toast('Tracker memory was reset - downloading all of its reps', 4000);
+    }
+    setTimeout(requestSync, 0);                        // after this status is stored
+  }
+  if (real() && S.settings.gen) {
+    const off = S.settings.gen * GEN_OFF;
+    if (m.boot != null) m.boot += off;
+    if (m.ses != null) m.ses += off;
+  }
   switch (m.t) {
     case 'st': {
       const first = !S.status;
@@ -361,7 +382,7 @@ async function onLinkState(st) {
     if (!(S.link instanceof DemoLink)) await dropDemoData();
     await S.link.send({ c: 'hi', time: Math.floor(Date.now() / 1000) });
     sendLift();
-    requestSync();
+    if (S.link instanceof DemoLink) requestSync();   // a real tracker syncs once its first status arrives
   }
 }
 

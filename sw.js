@@ -1,5 +1,5 @@
 // Offline cache: once loaded over HTTPS, the app opens at the gym with no signal.
-const CACHE = 'bartracker-v3.3';
+const CACHE = 'bartracker-v3.4';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'demo-data.js', 'manifest.webmanifest', 'icon.svg'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(

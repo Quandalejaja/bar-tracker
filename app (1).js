@@ -1,0 +1,834 @@
+/* Bar Tracker companion app -- Web Bluetooth + IndexedDB, no build step, no libraries.
+ * Android: Chrome.  iPhone: Bluefy browser (Safari has no Web Bluetooth).
+ * Protocol + math: README.md sections 2-3. */
+'use strict';
+
+const SVC = '8c3f0001-5e7a-4b1e-9d2c-6a1f0b0c7e01';
+const RX  = '8c3f0002-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // app -> tracker (write)
+const TX  = '8c3f0003-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // tracker -> app (notify)
+
+// Starting RPE-model values per lift (README 2.6). mvt: m/s at 1RM, d: m/s lost per rep, k: m/s per %1RM
+const DEFAULT_LIFTS = [
+  { name: 'squat',    mvt: 0.30, d: 0.035, k: 0.0137 },
+  { name: 'bench',    mvt: 0.17, d: 0.040, k: 0.0150 },
+  { name: 'deadlift', mvt: 0.15, d: 0.030, k: 0.0125 },
+];
+
+// Starting values for any lift name -- same table and matching order as firmware rpe.h liftDefaults()
+const NAME_DEFAULTS = [
+  ['bench', 0.17, 0.0150], ['chest', 0.17, 0.0150], ['front', 0.28, 0.0135],
+  ['squat', 0.30, 0.0137], ['leg', 0.30, 0.0137],
+  ['dead', 0.15, 0.0125], ['sumo', 0.15, 0.0125], ['rdl', 0.15, 0.0125],
+  ['thrust', 0.25, 0.0120], ['row', 0.45, 0.0110], ['ohp', 0.19, 0.0130],
+  ['overhead', 0.19, 0.0130], ['press', 0.19, 0.0130],
+];
+function liftDefaults(name) {
+  const n = name.toLowerCase(), hit = NAME_DEFAULTS.find(([key]) => n.includes(key));
+  return { mvt: hit ? hit[1] : 0.30, k: hit ? hit[2] : 0.0137, d: 0.035, cal: false };
+}
+
+const $ = (id) => document.getElementById(id);
+const fmt = (x, n = 2) => (x == null || isNaN(x) ? '–' : Number(x).toFixed(n));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let toastTimer;
+function toast(msg, ms = 2500) {
+  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+/* =====================================================================
+ *  Storage (IndexedDB): reps + key/value settings
+ * ===================================================================== */
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('bartracker', 1);
+      r.onupgradeneeded = () => {
+        const db = r.result;
+        if (!db.objectStoreNames.contains('reps')) db.createObjectStore('reps', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'k' });
+      };
+      r.onsuccess = () => { DB.db = r.result; res(); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  tx(store, mode, fn) {
+    return new Promise((res, rej) => {
+      const t = DB.db.transaction(store, mode), s = t.objectStore(store);
+      const out = fn(s);
+      t.oncomplete = () => res(out && 'result' in out ? out.result : out);
+      t.onerror = () => rej(t.error);
+    });
+  },
+  put: (store, obj) => DB.tx(store, 'readwrite', (s) => s.put(obj)),
+  get: (store, key) => DB.tx(store, 'readonly', (s) => s.get(key)),
+  del: (store, key) => DB.tx(store, 'readwrite', (s) => s.delete(key)),
+  all: (store) => DB.tx(store, 'readonly', (s) => s.getAll()),
+  clear: (store) => DB.tx(store, 'readwrite', (s) => s.clear()),
+};
+const repKey = (r) => (r.demo ? 'demo-' : '') + r.boot + '-' + r.id;
+
+/* =====================================================================
+ *  App state
+ * ===================================================================== */
+const S = {
+  settings: { lifts: JSON.parse(JSON.stringify(DEFAULT_LIFTS)), lift: 'squat', cursor: 0 },
+  reps: new Map(),          // key -> rep record (cache of the DB)
+  status: null,             // last {"t":"st"} from the tracker
+  link: null,               // BleLink or DemoLink
+  linkState: 'off',         // off | connecting | on | reconnecting
+  syncing: false,
+  maxSeen: 0,
+  live: [],                 // {t, p, v, s} for the live chart
+  openSets: new Set(),      // history sets the user has expanded (kept open across re-renders)
+  lastIgn: '',
+};
+const liftCfg = (name) => S.settings.lifts.find((l) => l.name === name) || { name, ...DEFAULT_LIFTS[0], name };
+const saveSettings = () => DB.put('kv', { k: 'settings', v: S.settings });
+const effLift = (r) => r.liftEdit || r.lift;
+
+/* ---- weight units: everything is STORED in kg (tracker + database); shown in kg or lb ---- */
+const LB_PER_KG = 2.20462;
+const unit = () => S.settings.unit || 'kg';
+const other = () => (unit() === 'kg' ? 'lb' : 'kg');
+const num1 = (x) => String(Math.round(x * 10) / 10);                     // 142.88 -> "142.9", 140 -> "140"
+const kgTo = (kg, u) => (u === 'lb' ? kg * LB_PER_KG : kg);
+const toKg = (x, u) => (u === 'lb' ? x / LB_PER_KG : x);
+const wtIn = (kg) => (kg > 0 ? num1(kgTo(kg, unit())) : '');            // value for an input box
+const wtFromInput = (v) => { const x = parseFloat(v); return isNaN(x) || x <= 0 ? 0 : toKg(x, unit()); };
+const wt = (kg) => (kg > 0 ? `${num1(kgTo(kg, unit()))} ${unit()} (${num1(kgTo(kg, other()))} ${other()})` : `? ${unit()}`);
+const wtShort = (kg) => (kg > 0 ? `${num1(kgTo(kg, unit()))} ${unit()}` : `? ${unit()}`);
+function showConv(inputId, convId) {                                       // "= 142.9 kg" under a box
+  const kg = wtFromInput($(inputId).value);
+  $(convId).textContent = kg > 0 ? `= ${num1(kgTo(kg, other()))} ${other()}` : '';
+}
+function applyUnitUi() {
+  document.querySelectorAll('.u').forEach((s) => (s.textContent = unit()));
+  document.querySelectorAll('input.wt').forEach((i) => (i.step = unit() === 'lb' ? '5' : '2.5'));
+  document.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('active', b.dataset.unit === unit()));
+}
+const effLoad = (r) => (r.loadEdit != null ? r.loadEdit : r.load);
+
+/* =====================================================================
+ *  RPE model -- identical to firmware rpe.h
+ *    RIR = (v - MVT) / d,  RPE = 10 - RIR  (5..10, nearest 0.5)
+ * ===================================================================== */
+function perRepLoss(p) {
+  if (p.cal || !(p.k > 0)) return p.d;
+  return 2.78 * p.k;                                   // Brzycki: 2.78 %1RM per rep x m/s per %1RM
+}
+// vRef = fastest of the last 3 earlier reps in the set, gaps = how many reps ago (blends in this set's own slowdown)
+function estRpe(v, liftName, vRef = 0, gaps = 0) {
+  const p = liftCfg(liftName);
+  let d = perRepLoss(p);
+  if (!(d > 0.005)) d = 0.035;
+  if (gaps >= 2 && vRef > v) {
+    const dObs = Math.min(0.15, Math.max(0.01, (vRef - v) / gaps));
+    const prior = p.cal ? 8 : 4;                       // the prior counts as this many reps
+    d = (prior * d + gaps * dObs) / (prior + gaps);
+  }
+  let rpe = 10 - (v - p.mvt) / d;
+  if (!(rpe >= 5)) rpe = 5;
+  if (rpe > 10) rpe = 10;
+  return Math.round(rpe * 2) / 2;
+}
+function repRpe(r) {                                  // same inputs the tracker uses (rpe.h / onRep)
+  const set = setReps(r.boot, r.set, r.demo), i = set.findIndex((x) => x.key === r.key);
+  let vRef = 0, gaps = 0;
+  for (let g = 1; g <= 3 && i - g >= 0; g++) if (set[i - g].mcv > vRef) { vRef = set[i - g].mcv; gaps = g; }
+  return estRpe(r.mcv, effLift(r), vRef, gaps);
+}
+
+// Fit MVT and d from reps where you logged an actual RPE:  v = MVT + d * RIR  (least squares)
+function calibrate(liftName) {
+  const pts = [...S.reps.values()]
+    .filter((r) => effLift(r) === liftName && r.actualRpe != null)
+    .map((r) => ({ x: 10 - r.actualRpe, y: r.mcv }));
+  const distinct = new Set(pts.map((p) => p.x)).size;
+  if (pts.length < 3 || distinct < 2) return { ok: false, n: pts.length };
+  const n = pts.length, mx = pts.reduce((a, p) => a + p.x, 0) / n, my = pts.reduce((a, p) => a + p.y, 0) / n;
+  let sxy = 0, sxx = 0;
+  for (const p of pts) { sxy += (p.x - mx) * (p.y - my); sxx += (p.x - mx) ** 2; }
+  const d = sxy / sxx, mvt = my - d * mx;
+  if (!(d > 0.005) || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
+  const L = liftCfg(liftName);
+  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true;
+  return { ok: true, n, d: L.d, mvt: L.mvt };
+}
+
+/* =====================================================================
+ *  Bluetooth link: JSON lines over one notify + one write characteristic
+ * ===================================================================== */
+class BleLink {
+  constructor(onLine, onState) { this.onLine = onLine; this.onState = onState; this.buf = ''; this.dec = new TextDecoder(); this.wq = Promise.resolve(); this.want = false; }
+  async connect() {
+    if (!navigator.bluetooth) throw new Error('no-bt');
+    this.device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SVC] }, { namePrefix: 'BarTracker' }], optionalServices: [SVC],
+    });
+    this.device.addEventListener('gattserverdisconnected', () => this.onDrop());
+    this.want = true;
+    await this.open();
+  }
+  async open() {
+    this.onState('connecting');
+    const server = await this.device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    this.rx = await svc.getCharacteristic(RX);
+    this.tx = await svc.getCharacteristic(TX);
+    this.buf = '';
+    this.tx.addEventListener('characteristicvaluechanged', (e) => this.onData(e.target.value));
+    await this.tx.startNotifications();
+    this.onState('on');
+  }
+  onData(dv) {
+    this.buf += this.dec.decode(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength), { stream: true });
+    let i;
+    while ((i = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1);
+      if (!line.trim()) continue;
+      try { this.onLine(JSON.parse(line)); } catch (e) { console.warn('bad line', line.slice(0, 80)); }
+    }
+  }
+  async onDrop() {
+    if (!this.want) { this.onState('off'); return; }
+    this.onState('reconnecting');
+    for (let attempt = 0; this.want; attempt++) {          // auto-reconnect while the page is open
+      await sleep(Math.min(1000 + attempt * 1000, 5000));
+      if (!this.want) break;
+      try { await this.open(); return; } catch (e) { /* tracker off / out of range: keep trying */ }
+    }
+  }
+  send(obj) {                                              // GATT writes must not overlap: chain them
+    const data = new TextEncoder().encode(JSON.stringify(obj));
+    this.wq = this.wq.then(() => {
+      if (!this.rx || !this.device.gatt.connected) return;
+      return (this.rx.writeValueWithResponse ? this.rx.writeValueWithResponse(data) : this.rx.writeValue(data));
+    }).catch((e) => console.warn('write failed', e));
+    return this.wq;
+  }
+  disconnect() { this.want = false; if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); this.onState('off'); }
+}
+
+/* Demo: pretends to be a tracker using real records generated by the firmware code.
+ * First 5 reps act as an offline session waiting in flash; the rest are "lifted live". */
+class DemoLink {
+  constructor(onLine, onState) { this.onLine = onLine; this.onState = onState; this.timers = []; this.lastId = 0; }
+  async connect() {
+    this.onState('connecting'); await sleep(400); this.onState('on');
+    const now = Date.now() / 1000;
+    this.reps = DEMO_REPS.map((r, i) => ({ ...r, demo: true, ts: Math.round(now - 3600 + i * 40) }));
+    this.stored = this.reps.slice(0, 5); this.liveQ = this.reps.slice(5); this.lastId = this.stored.at(-1).id;
+    this.up = 600000; this.status();
+    this.timers.push(setInterval(() => this.status(), 2000));
+    this.playNext(2500);
+  }
+  emit(m) { setTimeout(() => this.onLine(JSON.parse(JSON.stringify(m))), 0); }
+  status() {
+    this.up += 2000;
+    const r = this.cur;
+    this.emit({ t: 'st', fw: '3.0-demo', boot: 3, up: this.up, bat: 78, mv: 3920, sensor: 1, fsU: 48000, fsT: 1441792,
+      last: this.lastId, acked: this.acked || 0, lift: r ? r.lift : 'squat', load: r ? r.load : 140, e1rm: r ? r.e1rm : 180,
+      set: r ? r.set : 1, n: r ? r.n : 0, best: 0, vl: r ? r.vl : 0, rpe: r ? r.rpe : 0, sync: 0, timeOk: 1, demo: 1 });
+  }
+  send(o) {
+    if (o.c === 'sync') {
+      const list = this.stored.filter((r) => r.id > o.after);
+      this.emit({ t: 'sync', after: o.after });
+      list.forEach((r, i) => setTimeout(() => this.onLine({ ...r }), 150 + i * 120));
+      setTimeout(() => this.onLine({ t: 'syncdone', n: list.length, last: this.lastId }), 200 + list.length * 120);
+    } else if (o.c === 'ack') this.acked = o.id;
+    else if (o.c === 'undo' && this.cur) { this.lastId++; this.emit({ id: this.lastId, t: 'del', boot: 3, of: this.cur.id }); }
+    return Promise.resolve();
+  }
+  playNext(delay) {
+    if (!this.liveQ.length) { this.cycle = (this.cycle || 0) + 1; this.liveQ = this.reps.slice(5).map((r) => ({ ...r, set: r.set + 10 * this.cycle })); }
+    const r = this.liveQ.shift();
+    const d = r.tr.d, T = d.at(-1)[0];
+    const t0 = Date.now() + delay;
+    const tick = setInterval(() => {
+      const t = Date.now() - t0;
+      if (t < 0) { this.emit({ t: 'l', p: 0, v: 0, s: 0 }); return; }
+      if (t > T) {
+        clearInterval(tick);
+        this.lastId++; this.cur = { ...r, id: this.lastId, ts: Math.round(Date.now() / 1000), up: this.up };
+        this.stored.push(this.cur); this.emit(this.cur);
+        this.playNext(r.lift === 'deadlift' ? 2500 : 1500);
+        return;
+      }
+      let i = d.findIndex((k) => k[0] >= t); if (i < 0) i = d.length - 1;
+      this.emit({ t: 'l', p: d[i][1], v: d[i][2], s: i >= r.tr.b ? 1 : 0 });
+    }, 50);
+    this.timers.push(tick);
+  }
+  disconnect() { this.timers.forEach((t) => { clearInterval(t); clearTimeout(t); }); this.onState('off'); }
+}
+
+/* =====================================================================
+ *  Messages from the tracker
+ * ===================================================================== */
+// If the tracker's memory was wiped (reflashed with "erase flash", or a different tracker), its rep ids,
+// boot and session numbers restart at 1: below this phone's sync cursor, and clashing with reps already
+// stored here. Each such reset starts a new "generation": cursor back to 0, and its boot/session numbers
+// are offset so old and new reps never share a key.
+const GEN_OFF = 100000;
+const real = () => S.link && !(S.link instanceof DemoLink);
+
+async function handleMsg(m) {
+  if (m.t === 'st' && !S.status && real()) {          // first status after connecting: sync from here
+    if (m.last < (S.settings.cursor || 0)) {
+      S.settings.gen = (S.settings.gen || 0) + 1;
+      S.settings.cursor = 0; S.maxSeen = 0;
+      await saveSettings();
+      toast('Tracker memory was reset - downloading all of its reps', 4000);
+    }
+    setTimeout(requestSync, 0);                        // after this status is stored
+  }
+  if (real() && S.settings.gen) {
+    const off = S.settings.gen * GEN_OFF;
+    if (m.boot != null) m.boot += off;
+    if (m.ses != null) m.ses += off;
+  }
+  switch (m.t) {
+    case 'st': {
+      const first = !S.status;
+      S.status = m;
+      if (first) await fixTimestamps();
+      renderTop(); renderTiles(); if (isView('device')) renderDevice();
+      break;
+    }
+    case 'l':
+      S.live.push({ t: performance.now(), p: m.p / 1000, v: m.v / 1000, s: m.s });
+      if (S.live.length > 400) S.live.splice(0, S.live.length - 400);
+      $('liveState').textContent = m.s ? 'lifting' : 'ready';
+      $('liveState').classList.toggle('on', !!m.s);
+      break;
+    case 'rep': {
+      const isNew = await storeRep(m);
+      if (m.id > S.maxSeen + 1 && S.maxSeen > 0 && !S.syncing && !m.demo) requestSync();   // missed one: catch up
+      S.maxSeen = Math.max(S.maxSeen, m.id);
+      if (isNew && !S.syncing) { S.currentSet = { boot: m.boot, set: m.set, demo: !!m.demo }; renderCurSet(); renderTiles(m); }
+      if (isView('history') && !S.syncing) renderHistory();
+      break;
+    }
+    case 'del': {
+      const k = (S.link instanceof DemoLink ? 'demo-' : '') + m.boot + '-' + m.of;
+      S.reps.delete(k); await DB.del('reps', k);
+      S.maxSeen = Math.max(S.maxSeen, m.id);
+      renderCurSet(); renderTiles();
+      break;
+    }
+    case 'ign':
+      $('ignNote').textContent = 'ignored: ' + m.why;
+      clearTimeout(S.ignT); S.ignT = setTimeout(() => ($('ignNote').textContent = ''), 6000);
+      break;
+    case 'sync':
+      S.syncing = true; renderTop();
+      break;
+    case 'syncdone':
+      S.syncing = false;
+      if (!(S.link instanceof DemoLink)) {
+        S.settings.cursor = Math.max(S.settings.cursor || 0, m.last);
+        await saveSettings();
+        S.link.send({ c: 'ack', id: S.settings.cursor });
+      } else S.link.send({ c: 'ack', id: m.last });
+      S.maxSeen = Math.max(S.maxSeen, m.last);
+      if (m.n) toast(`Synced ${m.n} rep${m.n > 1 ? 's' : ''} from the tracker`);
+      renderTop(); renderHistory(); renderCurSet();
+      break;
+  }
+}
+
+async function storeRep(r) {
+  const key = repKey(r);
+  const old = S.reps.get(key);
+  if (!r.ts && S.status && S.status.boot === r.boot && !r.demo)        // recorded before the clock was set
+    r.ts = Math.round(Date.now() / 1000 - (S.status.up - r.up) / 1000);
+  const rec = { ...r, key };
+  if (old) for (const f of ['actualRpe', 'liftEdit', 'loadEdit']) if (old[f] != null) rec[f] = old[f];   // keep your edits
+  S.reps.set(key, rec);
+  await DB.put('reps', rec);
+  return !old;
+}
+
+async function fixTimestamps() {
+  if (!S.status) return;
+  for (const r of S.reps.values()) {
+    if (!r.ts && !r.demo && r.boot === S.status.boot) {
+      r.ts = Math.round(Date.now() / 1000 - (S.status.up - r.up) / 1000);
+      await DB.put('reps', r);
+    }
+  }
+}
+
+function sendLift() {
+  if (!S.link || S.linkState !== 'on') return;
+  const L = liftCfg(S.settings.lift);
+  S.link.send({ c: 'lift', name: L.name, mvt: L.mvt, d: L.d, k: L.k, cal: L.cal ? 1 : 0, load: L.load || 0, e1rm: L.e1rm || 0 });
+}
+function requestSync() {
+  if (!S.link || S.linkState !== 'on') return;
+  S.link.send({ c: 'sync', after: S.link instanceof DemoLink ? 0 : S.settings.cursor || 0 });
+}
+
+async function onLinkState(st) {
+  const was = S.linkState;
+  S.linkState = st;
+  renderTop();
+  $('connectCard').style.display = st === 'off' ? '' : 'none';
+  if (st === 'on' && was !== 'on') {
+    S.status = null;
+    if (!(S.link instanceof DemoLink)) await dropDemoData();
+    await S.link.send({ c: 'hi', time: Math.floor(Date.now() / 1000) });
+    sendLift();
+    if (S.link instanceof DemoLink) requestSync();   // a real tracker syncs once its first status arrives
+  }
+}
+
+async function connect(demo) {
+  if (S.link) S.link.disconnect();
+  S.link = demo ? new DemoLink(handleMsg, onLinkState) : new BleLink(handleMsg, onLinkState);
+  try { await S.link.connect(); }
+  catch (e) {
+    S.link = null; onLinkState('off');
+    if (e.message === 'no-bt') toast(/iPhone|iPad/.test(navigator.userAgent)
+      ? 'Safari has no Bluetooth for websites. Open this page in the free Bluefy browser.'
+      : 'This browser has no Web Bluetooth. Use Chrome on Android.', 6000);
+    else if (e.name !== 'NotFoundError') toast('Could not connect: ' + e.message, 4000);   // NotFound = picker cancelled
+  }
+}
+
+async function dropDemoData() {
+  let n = 0;
+  for (const [k, r] of S.reps) if (r.demo) { S.reps.delete(k); await DB.del('reps', k); n++; }
+  if (n) renderHistory();
+}
+
+/* =====================================================================
+ *  Rendering
+ * ===================================================================== */
+const isView = (v) => $('view-' + v).classList.contains('active');
+
+function renderTop() {
+  const st = S.linkState, s = S.status;
+  const dot = $('connDot');
+  dot.className = 'dot' + (st === 'on' ? (S.syncing ? ' busy' : ' on') : st === 'off' ? '' : ' busy');
+  $('connText').textContent = { off: 'Not connected', connecting: 'Connecting…', reconnecting: 'Reconnecting…' }[st]
+    || (S.syncing ? 'Syncing…' : S.link instanceof DemoLink ? 'Demo tracker' : 'Connected');
+  $('battText').textContent = s && st === 'on' ? (s.bat < 0 ? 'USB power' : `🔋 ${s.bat}%`) : '';
+  $('flashText').textContent = s && st === 'on' ? `flash ${Math.round((s.fsU / s.fsT) * 100)}% · ${Math.max(0, s.last - s.acked)} unsynced` : '';
+}
+
+function setReps(boot, set, demo) {
+  return [...S.reps.values()].filter((r) => r.boot === boot && r.set === set && !!r.demo === !!demo).sort((a, b) => a.id - b.id);
+}
+
+function renderTiles() {
+  const cs = S.currentSet;
+  const reps = cs ? setReps(cs.boot, cs.set, cs.demo) : [];
+  const last = reps.at(-1);
+  $('tReps').textContent = reps.length;
+  $('tMcv').textContent = last ? fmt(last.mcv) : '–';
+  $('tRpe').textContent = last ? fmt(repRpe(last), 1) : '–';
+  const best = Math.max(0, ...reps.map((r) => r.mcv));
+  $('tVl').textContent = last ? Math.round(((best - last.mcv) / best) * 100) + '%' : '–';
+  $('tRom').textContent = last ? Math.round(last.rom * 100) : '–';
+  $('tPeak').textContent = last ? fmt(last.pv) : '–';
+}
+
+function repRow(r, best) {
+  const w = best ? Math.max(4, (r.mcv / best) * 100) : 0;
+  return `<div class="rep" data-key="${r.key}"><b>${r.n}</b>
+    <span class="mono">${fmt(r.mcv)} <small class="muted">m/s</small></span>
+    <span><div class="bar" style="width:${w}%"></div></span>
+    <span class="mono muted">${Math.round(r.rom * 100)} cm</span>
+    <span class="rpe">${fmt(repRpe(r), 1)}</span></div>`;
+}
+
+function renderCurSet() {
+  const cs = S.currentSet, el = $('curSetList');
+  const reps = cs ? setReps(cs.boot, cs.set, cs.demo) : [];
+  if (!reps.length) { el.innerHTML = '<p class="muted">Reps show up here as you lift.</p>'; return; }
+  const best = Math.max(...reps.map((r) => r.mcv));
+  el.innerHTML = `<div class="muted small" style="margin-bottom:4px">${effLift(reps[0])} · ${wt(effLoad(reps[0]))} — tap a rep to replay</div>`
+    + reps.slice().reverse().map((r) => repRow(r, best)).join('');
+  el.querySelectorAll('.rep').forEach((d) => (d.onclick = () => openPlayer(reps.map((r) => r.key), d.dataset.key)));
+}
+
+function renderHistory() {
+  const sessions = new Map();
+  for (const r of S.reps.values()) {
+    const sk = (r.demo ? 'demo-' : '') + r.ses;
+    if (!sessions.has(sk)) sessions.set(sk, new Map());
+    const sets = sessions.get(sk), k = r.boot + '-' + r.set;
+    if (!sets.has(k)) sets.set(k, []);
+    sets.get(k).push(r);
+  }
+  const list = [...sessions.entries()].map(([sk, sets]) => {
+    const all = [...sets.values()].flat();
+    return { sk, sets, t: Math.max(...all.map((r) => r.ts || 0)), id: Math.max(...all.map((r) => r.id)), demo: all[0].demo };
+  }).sort((a, b) => (b.t - a.t) || (b.id - a.id));
+
+  if (!list.length) { $('historyList').innerHTML = '<div class="card muted">No workouts yet. Lift with the tracker on — reps are saved on the tracker even with your phone off, and sync next time you connect.</div>'; return; }
+  let html = '';
+  for (const s of list) {
+    const date = s.t ? new Date(s.t * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Time unknown';
+    html += `<div class="sess">${date}${s.demo ? ' · demo' : ''}</div>`;
+    const sets = [...s.sets.values()].map((reps) => reps.sort((a, b) => a.id - b.id)).sort((a, b) => a[0].id - b[0].id);
+    sets.forEach((reps, i) => {
+      const best = Math.max(...reps.map((r) => r.mcv)), last = reps.at(-1);
+      const vl = Math.round(((best - last.mcv) / best) * 100);
+      const rpe = Math.max(...reps.map(repRpe));
+      const keys = reps.map((r) => r.key).join(',');
+      html += `<div class="setcard"><div class="sethead" data-keys="${keys}">
+        <span><b>${effLift(reps[0])}</b> · ${wt(effLoad(reps[0]))} × ${reps.length}</span>
+        <span class="muted mono">best ${fmt(best)} · VL ${vl}% · RPE ${fmt(rpe, 1)}</span></div>
+        <div class="mini">${reps.map((r) => `<div style="height:${(r.mcv / best) * 100}%"></div>`).join('')}</div>
+        <div class="replist" style="${S.openSets.has(reps[0].key) ? '' : 'display:none'}">${reps.map((r) => repRow(r, best)).join('')}</div></div>`;
+    });
+  }
+  $('historyList').innerHTML = html;
+  $('historyList').querySelectorAll('.setcard').forEach((card) => {
+    const keys = card.querySelector('.sethead').dataset.keys.split(',');
+    const listEl = card.querySelector('.replist');
+    card.querySelector('.sethead').onclick = card.querySelector('.mini').onclick = () => {
+      const open = listEl.style.display === 'none';
+      listEl.style.display = open ? '' : 'none';
+      if (open) S.openSets.add(keys[0]); else S.openSets.delete(keys[0]);
+    };
+    listEl.querySelectorAll('.rep').forEach((d) => (d.onclick = () => openPlayer(keys, d.dataset.key)));
+  });
+}
+
+function renderLiftSelects() {
+  const opts = S.settings.lifts.map((l) => `<option>${l.name}</option>`).join('');
+  $('liftSel').innerHTML = opts; $('edLift').innerHTML = opts;
+  $('liftSel').value = S.settings.lift;
+  const L = liftCfg(S.settings.lift);
+  $('loadIn').value = wtIn(L.load); $('e1rmIn').value = wtIn(L.e1rm);
+  showConv('loadIn', 'loadConv'); showConv('e1rmIn', 'e1rmConv'); applyUnitUi();
+}
+
+function renderLifts() {
+  $('liftList').innerHTML = S.settings.lifts.map((L, i) => {
+    const logged = [...S.reps.values()].filter((r) => effLift(r) === L.name && r.actualRpe != null).length;
+    return `<div class="liftrow" data-i="${i}">
+      <div><b>${L.name}</b>${L.cal ? '<span class="badge">calibrated</span>' : ''} <span class="muted small">${logged} rep${logged === 1 ? '' : 's'} with actual RPE</span></div>
+      <div class="row">
+        <label>MVT m/s<input data-f="mvt" type="number" step="0.01" value="${L.mvt}"></label>
+        <label>d m/s/rep<input data-f="d" type="number" step="0.005" value="${L.d}"></label>
+        <label>k m/s/%<input data-f="k" type="number" step="0.001" value="${L.k}"></label>
+        <label>e1RM ${unit()}<input data-f="e1rm" class="wt" type="number" step="${unit() === 'lb' ? 5 : 2.5}" value="${wtIn(L.e1rm)}"></label>
+      </div>
+      <div class="row gap"><button class="ghost grow" data-a="cal">Calibrate from my RPEs</button>
+        <button class="ghost" data-a="reset">Reset</button>${DEFAULT_LIFTS.some((d) => d.name === L.name) ? '' : '<button class="danger" data-a="rm">Remove</button>'}</div></div>`;
+  }).join('');
+  $('liftList').querySelectorAll('.liftrow').forEach((row) => {
+    const L = S.settings.lifts[+row.dataset.i];
+    row.querySelectorAll('input').forEach((inp) => (inp.onchange = async () => {
+      const v = parseFloat(inp.value);
+      L[inp.dataset.f] = inp.dataset.f === 'e1rm' ? wtFromInput(inp.value) : isNaN(v) ? 0 : v;
+      if (inp.dataset.f !== 'e1rm') L.cal = false;
+      await saveSettings(); sendLift(); renderLifts();
+    }));
+    row.querySelectorAll('button').forEach((b) => (b.onclick = async () => {
+      if (b.dataset.a === 'cal') {
+        const res = calibrate(L.name);
+        if (res.ok) toast(`${L.name}: MVT ${res.mvt} m/s, d ${res.d} m/s per rep (from ${res.n} reps)`, 4500);
+        else toast(res.bad ? 'Those RPEs don\'t fit a clear trend yet — log a wider range (e.g. RPE 6 to 10).' : `Need at least 3 reps with actual RPE at 2+ different RPEs (have ${res.n}).`, 4500);
+      } else if (b.dataset.a === 'reset') {
+        const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
+        Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false });
+      } else if (b.dataset.a === 'rm') {
+        S.settings.lifts.splice(+row.dataset.i, 1);
+        if (S.settings.lift === L.name) S.settings.lift = 'squat';
+      }
+      await saveSettings(); sendLift(); renderLifts(); renderLiftSelects();
+    }));
+  });
+}
+
+function renderDevice() {
+  const s = S.status;
+  const rows = s && S.linkState === 'on' ? [
+    ['Firmware', s.fw], ['Sensor', s.sensor ? 'OK' : 'NOT FOUND'], ['Battery', s.bat < 0 ? 'USB / none' : `${s.bat}% (${(s.mv / 1000).toFixed(2)} V)`],
+    ['Flash log', `${(s.fsU / 1024).toFixed(0)} / ${(s.fsT / 1024).toFixed(0)} KB`], ['Last rep id', s.last], ['Synced up to', s.acked],
+    ['Boot #', s.boot], ['Uptime', `${Math.round(s.up / 60000)} min`], ['Clock set', s.timeOk ? 'yes' : 'no'],
+  ] : [['Status', 'not connected']];
+  $('devInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  const reps = [...S.reps.values()];
+  $('appInfo').innerHTML = [['Reps stored', reps.filter((r) => !r.demo).length], ['Sessions', new Set(reps.filter((r) => !r.demo).map((r) => r.ses)).size],
+    ['Synced up to id', S.settings.cursor || 0], ['Browser', navigator.bluetooth ? 'Bluetooth OK' : 'no Web Bluetooth']]
+    .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+}
+
+/* =====================================================================
+ *  Live chart (last 6 s)
+ * ===================================================================== */
+function sizeCanvas(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight || +c.getAttribute('height');
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = c.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+function drawLive() {
+  const c = $('liveChart');
+  if (isView('live') && c.clientWidth) {
+    const { ctx, w, h } = sizeCanvas(c);
+    ctx.clearRect(0, 0, w, h);
+    const now = performance.now(), span = 6000, mid = h / 2;
+    ctx.strokeStyle = css('--line'); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+    ctx.fillStyle = css('--muted'); ctx.font = '12px ' + css('--font');
+    ctx.fillText('+1.5 m/s', 4, 12); ctx.fillText('−1.5', 4, h - 4);
+    const pts = S.live.filter((p) => now - p.t < span);
+    const line = (key, scale, color) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+      pts.forEach((p, i) => { const x = w - ((now - p.t) / span) * w, y = mid - (p[key] / scale) * (h / 2 - 6); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+      ctx.stroke();
+    };
+    line('p', 0.9, css('--pos')); line('v', 1.5, css('--vel'));
+  }
+  requestAnimationFrame(drawLive);
+}
+
+/* =====================================================================
+ *  Rep player
+ * ===================================================================== */
+const P = { keys: [], i: 0, r: null, t: 0, T: 1, playing: false, speed: 1, last: 0 };
+
+function openPlayer(keys, key) {
+  P.keys = keys; P.i = Math.max(0, keys.indexOf(key));
+  $('player').classList.remove('hidden');
+  loadPlayerRep();
+}
+function loadPlayerRep() {
+  const r = S.reps.get(P.keys[P.i]);
+  if (!r) { closePlayer(); return; }
+  P.r = r; P.T = r.tr.d.at(-1)[0] / 1000 || 1; P.t = 0; P.playing = false;
+  P.stick = stickingPoint(r);
+  $('plTitle').textContent = `${effLift(r)} · ${wtShort(effLoad(r))} · rep ${r.n}`;
+  $('plPrev').disabled = P.i === 0; $('plNext').disabled = P.i === P.keys.length - 1;
+  $('edLift').value = effLift(r); $('edLoad').value = wtIn(effLoad(r)); showConv('edLoad', 'edLoadConv'); $('edRpe').value = r.actualRpe != null ? r.actualRpe : '';
+  const ld = effLoad(r);
+  const stats = [['Load', ld > 0 ? `${wtShort(ld)}<div class="small muted">${num1(kgTo(ld, other()))} ${other()}</div>` : '?'], ['Rep #', r.n], ['Est. RPE', fmt(repRpe(r), 1)], ['Actual RPE', r.actualRpe != null ? r.actualRpe : '–'],
+    ['Mean vel.', fmt(r.mcv) + ' m/s'], ['Propulsive', fmt(r.mpv) + ' m/s'], ['Peak vel.', fmt(r.pv) + ' m/s'],
+    ['ROM', Math.round(r.rom * 100) + ' cm'], ['Concentric', fmt(r.cd) + ' s'], ['Eccentric', r.ed ? fmt(r.ed) + ' s' : '–']];
+  if (P.stick) stats.push(['Sticking pt', fmt(P.stick.v) + ' m/s']);
+  $('plStats').innerHTML = stats.map(([k, v]) => `<div class="tile"><div class="lbl">${k}</div><div class="num">${v}</div></div>`).join('');
+  updatePlayBtn(); drawPlayer();
+}
+function closePlayer() { P.playing = false; $('player').classList.add('hidden'); }
+
+// Sticking point: lowest velocity between the first velocity peak and the highest later peak (concentric only)
+function stickingPoint(r) {
+  const d = r.tr.d, b = r.tr.b || 0;
+  let first = -1;
+  for (let i = b + 1; i < d.length - 1; i++) if (d[i][2] > 100 && d[i][2] >= d[i - 1][2] && d[i][2] > d[i + 1][2]) { first = i; break; }
+  if (first < 0) return null;
+  let minI = -1, minV = Infinity, laterMax = -Infinity;
+  for (let i = first + 1; i < d.length; i++) {
+    if (d[i][2] < minV && laterMax < 0) { minV = d[i][2]; minI = i; }
+    if (minI >= 0 && d[i][2] > minV + 30) laterMax = Math.max(laterMax, d[i][2]);
+  }
+  if (minI < 0 || laterMax < 0 || d[first][2] - minV < 30) return null;   // needs a real dip (>= 3 cm/s) and recovery
+  return { i: minI, t: d[minI][0] / 1000, v: minV / 1000 };
+}
+
+function sampleAt(d, tSec) {   // linear interpolation of [t,pos,vel,acc] keyframes
+  const t = tSec * 1000;
+  let i = d.findIndex((k) => k[0] >= t);
+  if (i <= 0) return i === 0 ? d[0] : d.at(-1);
+  const a = d[i - 1], b = d[i], f = (t - a[0]) / (b[0] - a[0] || 1);
+  return a.map((x, j) => x + (b[j] - x) * f);
+}
+
+function drawPlayer() {
+  const r = P.r; if (!r) return;
+  const d = r.tr.d, bIdx = r.tr.b || 0, tb = d[bIdx][0] / 1000;
+  const cur = sampleAt(d, P.t);
+
+  // ---- chart: velocity (left axis) + acceleration (right axis) vs time ----
+  const { ctx, w, h } = sizeCanvas($('plChart'));
+  ctx.clearRect(0, 0, w, h);
+  const padL = 34, padR = 34, padT = 10, padB = 20, cw = w - padL - padR, ch = h - padT - padB;
+  const vmax = Math.max(0.5, ...d.map((k) => Math.abs(k[2]) / 1000)) * 1.1;
+  const amax = Math.max(2, ...d.map((k) => Math.abs(k[3]) / 100)) * 1.1;
+  const X = (t) => padL + (t / P.T) * cw, Yv = (v) => padT + ch / 2 - (v / vmax) * (ch / 2), Ya = (a) => padT + ch / 2 - (a / amax) * (ch / 2);
+  if (r.ed > 0) { ctx.fillStyle = css('--ecc'); ctx.fillRect(X(0), padT, X(tb) - X(0), ch); }
+  ctx.strokeStyle = css('--line'); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(padL, Yv(0)); ctx.lineTo(w - padR, Yv(0)); ctx.stroke();
+  ctx.fillStyle = css('--muted'); ctx.font = '12px ' + css('--font');
+  ctx.textAlign = 'right'; ctx.fillText(vmax.toFixed(1), padL - 4, padT + 9); ctx.fillText('m/s', padL - 4, padT + 21); ctx.fillText((-vmax).toFixed(1), padL - 4, h - padB);
+  ctx.textAlign = 'left'; ctx.fillText(amax.toFixed(0), w - padR + 4, padT + 9); ctx.fillText('m/s²', w - padR + 4, padT + 21); ctx.fillText((-amax).toFixed(0), w - padR + 4, h - padB);
+  ctx.textAlign = 'center';
+  for (let s = 0; s <= P.T; s += P.T > 3 ? 1 : 0.5) ctx.fillText(s.toFixed(1) + 's', X(s), h - 4);
+  if (r.ed > 0) { ctx.fillStyle = css('--ecc-t'); ctx.fillText('eccentric', X(tb / 2), padT + 12); }
+  ctx.fillStyle = css('--muted'); ctx.fillText('concentric', X((tb + P.T) / 2), padT + 12);
+  const plot = (j, Y, scale, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    d.forEach((k, i) => { const x = X(k[0] / 1000), y = Y(k[j] / scale); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke();
+  };
+  ctx.globalAlpha = 0.85; plot(3, Ya, 100, css('--acc')); ctx.globalAlpha = 1; plot(2, Yv, 1000, css('--vel'));
+  if (P.stick) {
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(X(P.stick.t), Yv(P.stick.v), 5, 0, 7); ctx.fill();
+    ctx.fillText('sticking', X(P.stick.t), Yv(P.stick.v) + 18);
+  }
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;                                   // playhead
+  ctx.beginPath(); ctx.moveTo(X(P.t), padT); ctx.lineTo(X(P.t), padT + ch); ctx.stroke();
+  ctx.fillStyle = css('--vel'); ctx.beginPath(); ctx.arc(X(P.t), Yv(cur[2] / 1000), 4, 0, 7); ctx.fill();
+
+  // ---- gauge: bar height over the rep, with trail and live velocity ----
+  const g = sizeCanvas($('plGauge')), gc = g.ctx;
+  gc.clearRect(0, 0, g.w, g.h);
+  const pmin = Math.min(...d.map((k) => k[1])), pmax = Math.max(...d.map((k) => k[1]));
+  const prange = Math.max(100, pmax - pmin), gy = (p) => 26 + (1 - (p - pmin) / prange) * (g.h - 60);
+  const cx = g.w / 2;
+  gc.strokeStyle = css('--line'); gc.lineWidth = 6; gc.lineCap = 'round';
+  gc.beginPath(); gc.moveTo(cx, gy(pmax)); gc.lineTo(cx, gy(pmin)); gc.stroke();
+  gc.fillStyle = css('--muted'); gc.font = '12px ' + css('--font'); gc.textAlign = 'center';
+  gc.fillText(Math.round(prange / 10) + ' cm', cx, g.h - 8);
+  const ecc = P.t < tb;
+  gc.fillStyle = ecc ? css('--ecc-t') : css('--vel');
+  gc.fillRect(cx - 26, gy(cur[1]) - 7, 52, 14);                                    // the bar
+  gc.fillStyle = css('--text'); gc.font = 'bold 15px ' + css('--font');
+  gc.fillText(fmt(cur[2] / 1000) , cx, 14);
+  $('plTime').textContent = P.t.toFixed(2) + ' s';
+  $('plScrub').value = Math.round((P.t / P.T) * 1000);
+}
+
+function playerTick(ts) {
+  if (P.playing) {
+    const dt = (ts - P.last) / 1000;
+    P.t += dt * P.speed;
+    if (P.t >= P.T) { P.t = P.T; P.playing = false; updatePlayBtn(); }
+    drawPlayer();
+  }
+  P.last = ts;
+  requestAnimationFrame(playerTick);
+}
+function updatePlayBtn() { $('plPlay').textContent = P.playing ? '❚❚' : '▶'; }
+
+/* =====================================================================
+ *  Export CSV (for vbt_analyze.py / Excel)
+ * ===================================================================== */
+function exportCsv() {
+  const cols = ['date', 'session', 'set', 'rep', 'lift', 'load_kg', 'load_lb', 'mcv', 'mpv', 'peak', 'rom_m', 'conc_s', 'ecc_s', 'est_rpe', 'actual_rpe', 'vel_loss_pct'];
+  const reps = [...S.reps.values()].filter((r) => !r.demo).sort((a, b) => a.id - b.id);
+  const best = new Map();
+  for (const r of reps) { const k = r.boot + '-' + r.set; best.set(k, Math.max(best.get(k) || 0, r.mcv)); }
+  const rows = reps.map((r) => {
+    const b = best.get(r.boot + '-' + r.set);
+    return [r.ts ? new Date(r.ts * 1000).toISOString() : '', r.ses, r.set, r.n, effLift(r), effLoad(r) ? num1(effLoad(r)) : '', effLoad(r) ? num1(effLoad(r) * LB_PER_KG) : '', r.mcv, r.mpv, r.pv, r.rom, r.cd, r.ed,
+      repRpe(r), r.actualRpe != null ? r.actualRpe : '', Math.round(((b - r.mcv) / b) * 100)].join(',');
+  });
+  const csv = cols.join(',') + '\n' + rows.join('\n') + '\n';
+  const file = new File([csv], 'bar_tracker.csv', { type: 'text/csv' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { navigator.share({ files: [file] }).catch(() => {}); return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = 'bar_tracker.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* =====================================================================
+ *  Wiring
+ * ===================================================================== */
+function showView(v) {
+  document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + v));
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  if (v === 'history') renderHistory();
+  if (v === 'lifts') renderLifts();
+  if (v === 'device') renderDevice();
+}
+
+function wire() {
+  document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
+  $('btnConnect').onclick = () => connect(false);
+  $('btnDemo').onclick = () => connect(true);
+  $('btnDisconnect').onclick = () => { if (S.link) S.link.disconnect(); S.link = null; };
+  $('liftSel').onchange = async () => { S.settings.lift = $('liftSel').value; await saveSettings(); renderLiftSelects(); sendLift(); };
+  $('loadIn').onchange = $('e1rmIn').onchange = async () => {
+    const L = liftCfg(S.settings.lift);
+    L.load = wtFromInput($('loadIn').value); L.e1rm = wtFromInput($('e1rmIn').value);
+    showConv('loadIn', 'loadConv'); showConv('e1rmIn', 'e1rmConv');
+    await saveSettings(); sendLift();
+  };
+  $('loadIn').oninput = () => showConv('loadIn', 'loadConv');
+  $('e1rmIn').oninput = () => showConv('e1rmIn', 'e1rmConv');
+  $('edLoad').oninput = () => showConv('edLoad', 'edLoadConv');
+  document.querySelectorAll('.seg button').forEach((b) => (b.onclick = async () => {
+    S.settings.unit = b.dataset.unit;
+    renderLiftSelects(); renderCurSet(); if (isView('history')) renderHistory(); if (isView('lifts')) renderLifts();
+    await saveSettings();
+  }));
+  $('btnNewSet').onclick = () => { if (S.link) { S.link.send({ c: 'newset' }); S.currentSet = null; renderCurSet(); renderTiles(); toast('New set'); } };
+  $('btnUndo').onclick = () => S.link && S.link.send({ c: 'undo' });
+  $('btnSyncNow').onclick = $('btnDevSync').onclick = () => (S.linkState === 'on' ? requestSync() : toast('Connect the tracker first'));
+  $('btnExport').onclick = exportCsv;
+  $('btnClearSynced').onclick = () => S.link && S.link.send({ c: 'clear', all: 0 });
+  $('btnClearAll').onclick = () => {
+    const s = S.status, unsynced = s ? Math.max(0, s.last - s.acked) : 0;
+    if (S.link && confirm(`Erase the tracker's whole log?${unsynced ? `\n${unsynced} reps are NOT synced and will be lost.` : ''}`)) S.link.send({ c: 'clear', all: 1 });
+  };
+  $('btnSleep').onclick = () => S.link && S.link.send({ c: 'sleep' });
+  $('btnWipeApp').onclick = async () => {
+    if (!confirm('Delete every workout stored on this phone? (The tracker\'s own log is not touched.)')) return;
+    await DB.clear('reps'); S.reps.clear(); S.settings.cursor = 0; await saveSettings(); renderHistory(); renderDevice(); renderCurSet();
+  };
+  $('btnAddLift').onclick = async () => {
+    const name = $('newLiftName').value.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').slice(0, 22);
+    if (!name || S.settings.lifts.some((l) => l.name === name)) return;
+    S.settings.lifts.push({ name, ...liftDefaults(name) });
+    $('newLiftName').value = ''; await saveSettings(); renderLifts(); renderLiftSelects();
+  };
+
+  // player
+  $('plClose').onclick = closePlayer;
+  $('plPrev').onclick = () => { if (P.i > 0) { P.i--; loadPlayerRep(); } };
+  $('plNext').onclick = () => { if (P.i < P.keys.length - 1) { P.i++; loadPlayerRep(); } };
+  $('plPlay').onclick = () => { if (P.t >= P.T) P.t = 0; P.playing = !P.playing; updatePlayBtn(); };
+  $('plScrub').oninput = () => { P.playing = false; updatePlayBtn(); P.t = ($('plScrub').value / 1000) * P.T; drawPlayer(); };
+  document.querySelectorAll('.speed').forEach((b) => (b.onclick = () => {
+    P.speed = +b.dataset.s; document.querySelectorAll('.speed').forEach((x) => x.classList.toggle('active', x === b));
+  }));
+  $('edRpe').innerHTML = '<option value="">–</option>' + [5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10].map((v) => `<option>${v}</option>`).join('');
+  $('edSave').onclick = async () => {
+    const r = P.r, lift = $('edLift').value, load = wtFromInput($('edLoad').value);
+    const targets = $('edWholeSet').checked ? setReps(r.boot, r.set, r.demo) : [r];
+    for (const x of targets) {
+      x.liftEdit = lift !== x.lift ? lift : undefined;
+      x.loadEdit = load > 0 && Math.abs(load - x.load) > 0.01 ? load : undefined;
+      await DB.put('reps', x);
+    }
+    r.actualRpe = $('edRpe').value === '' ? undefined : parseFloat($('edRpe').value);
+    await DB.put('reps', r);
+    toast('Saved'); loadPlayerRep(); renderCurSet(); if (isView('history')) renderHistory();
+  };
+  $('edDelete').onclick = async () => {
+    if (!confirm('Delete this rep from the phone?')) return;
+    S.reps.delete(P.r.key); await DB.del('reps', P.r.key);
+    P.keys.splice(P.i, 1); P.i = Math.min(P.i, P.keys.length - 1);
+    renderCurSet(); renderHistory(); renderTiles();
+    if (P.keys.length) loadPlayerRep(); else closePlayer();
+  };
+  window.addEventListener('resize', () => { if (!$('player').classList.contains('hidden')) drawPlayer(); });
+}
+
+async function init() {
+  await DB.open();
+  const st = await DB.get('kv', 'settings');
+  if (st && st.v) S.settings = { ...S.settings, ...st.v };
+  for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
+  for (const r of await DB.all('reps')) S.reps.set(r.key, r);
+  wire(); renderLiftSelects(); renderTop(); renderTiles();
+  if (!navigator.bluetooth) $('btHelp').innerHTML = /iPhone|iPad/.test(navigator.userAgent)
+    ? 'iPhone: Safari can\'t use Bluetooth from a web page. Open this page in the free <b>Bluefy</b> browser.'
+    : 'This browser has no Web Bluetooth — use <b>Chrome</b> on Android.';
+  requestAnimationFrame(drawLive); requestAnimationFrame(playerTick);
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (new URLSearchParams(location.search).has('demo')) connect(true);
+}
+init();

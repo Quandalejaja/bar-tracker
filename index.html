@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1114">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Bar Tracker</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="conn"><span id="connDot" class="dot"></span><span id="connText">Not connected</span></div>
+  <div class="meta"><span id="battText"></span><span id="flashText"></span></div>
+</header>
+
+<main>
+  <!-- ================= LIVE ================= -->
+  <section id="view-live" class="view active">
+    <div id="connectCard" class="card center">
+      <h2>Bar Tracker</h2>
+      <p class="muted" id="btHelp">Turn the tracker on (blue breathing light), then connect.</p>
+      <button id="btnConnect" class="primary big">Connect tracker</button>
+      <button id="btnDemo" class="ghost">Try demo (no tracker)</button>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label class="grow">Lift<select id="liftSel"></select></label>
+        <label><span>Load <span class="u">kg</span></span><input id="loadIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0"><span class="conv" id="loadConv"></span></label>
+        <label><span>e1RM <span class="u">kg</span></span><input id="e1rmIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0"><span class="conv" id="e1rmConv"></span></label>
+      </div>
+      <div class="row unitrow"><span class="muted small">Units</span>
+        <div class="seg"><button data-unit="kg">kg</button><button data-unit="lb">lb</button></div></div>
+      <div class="row gap">
+        <button id="btnNewSet" class="primary grow">New set</button>
+        <button id="btnUndo" class="ghost">Undo rep</button>
+      </div>
+    </div>
+
+    <div class="tiles">
+      <div class="tile"><div class="lbl">Reps</div><div class="num" id="tReps">0</div></div>
+      <div class="tile"><div class="lbl">Last MCV <small>m/s</small></div><div class="num" id="tMcv">–</div></div>
+      <div class="tile"><div class="lbl">Est. RPE</div><div class="num" id="tRpe">–</div></div>
+      <div class="tile"><div class="lbl">Vel. loss</div><div class="num" id="tVl">–</div></div>
+      <div class="tile"><div class="lbl">ROM <small>cm</small></div><div class="num" id="tRom">–</div></div>
+      <div class="tile"><div class="lbl">Peak <small>m/s</small></div><div class="num" id="tPeak">–</div></div>
+    </div>
+
+    <div class="card">
+      <div class="cardhead"><span>Live bar velocity & position</span><span id="liveState" class="pill">idle</span></div>
+      <canvas id="liveChart" height="170"></canvas>
+      <div class="legend"><span class="lg vel">velocity</span><span class="lg pos">position</span></div>
+    </div>
+
+    <div class="card">
+      <div class="cardhead"><span>This set</span><span id="ignNote" class="muted small"></span></div>
+      <div id="curSetList" class="replist"><p class="muted">Reps show up here as you lift.</p></div>
+    </div>
+  </section>
+
+  <!-- ================= HISTORY ================= -->
+  <section id="view-history" class="view">
+    <div class="card">
+      <div class="row gap">
+        <button id="btnExport" class="ghost grow">Export CSV</button>
+        <button id="btnSyncNow" class="ghost grow">Sync from tracker</button>
+      </div>
+    </div>
+    <div id="historyList"></div>
+  </section>
+
+  <!-- ================= LIFTS ================= -->
+  <section id="view-lifts" class="view">
+    <div class="card">
+      <h3>Lifts & RPE model</h3>
+      <p class="muted small">RPE = 10 − (velocity − MVT) ÷ d. Log your actual RPE on a few reps (tap a rep → player), then Calibrate.</p>
+      <div id="liftList"></div>
+      <div class="row gap">
+        <input id="newLiftName" class="grow" placeholder="Custom lift name (e.g. front squat)">
+        <button id="btnAddLift" class="ghost">Add</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= DEVICE ================= -->
+  <section id="view-device" class="view">
+    <div class="card">
+      <h3>Tracker</h3>
+      <dl id="devInfo" class="kv"></dl>
+      <div class="row gap wrap">
+        <button id="btnDevSync" class="ghost grow">Sync now</button>
+        <button id="btnClearSynced" class="ghost grow">Free synced flash</button>
+      </div>
+      <div class="row gap wrap">
+        <button id="btnClearAll" class="danger grow">Erase tracker log</button>
+        <button id="btnSleep" class="ghost grow">Power off tracker</button>
+      </div>
+      <div class="row gap"><button id="btnDisconnect" class="ghost grow">Disconnect</button></div>
+    </div>
+    <div class="card">
+      <h3>On this phone</h3>
+      <dl id="appInfo" class="kv"></dl>
+      <button id="btnWipeApp" class="danger">Delete all workouts on this phone</button>
+    </div>
+  </section>
+</main>
+
+<nav id="tabs">
+  <button data-view="live" class="active">Live</button>
+  <button data-view="history">History</button>
+  <button data-view="lifts">Lifts</button>
+  <button data-view="device">Tracker</button>
+</nav>
+
+<!-- ================= REP PLAYER ================= -->
+<div id="player" class="sheet hidden" role="dialog" aria-label="Rep player">
+  <div class="sheethead">
+    <button id="plClose" class="ghost">‹ Back</button>
+    <span id="plTitle">Rep</span>
+    <span class="navbtns"><button id="plPrev" class="ghost">◀</button><button id="plNext" class="ghost">▶</button></span>
+  </div>
+  <div class="plbody">
+    <div class="plviz">
+      <canvas id="plGauge" width="90" height="260"></canvas>
+      <canvas id="plChart" height="260"></canvas>
+    </div>
+    <div class="legend"><span class="lg vel">velocity</span><span class="lg acc">acceleration</span><span class="lg ecc">eccentric</span><span class="lg stick">sticking point</span></div>
+    <div class="controls">
+      <button id="plPlay" class="primary round">▶</button>
+      <input id="plScrub" type="range" min="0" max="1000" value="0" class="grow">
+      <span id="plTime" class="mono">0.00 s</span>
+    </div>
+    <div class="row gap speeds">
+      <button class="speed" data-s="0.25">0.25×</button>
+      <button class="speed" data-s="0.5">0.5×</button>
+      <button class="speed active" data-s="1">1×</button>
+    </div>
+    <div class="tiles small" id="plStats"></div>
+    <div class="card">
+      <h3>Edit</h3>
+      <div class="row">
+        <label class="grow">Lift<select id="edLift"></select></label>
+        <label><span>Load <span class="u">kg</span></span><input id="edLoad" class="wt" type="number" inputmode="decimal" step="2.5"><span class="conv" id="edLoadConv"></span></label>
+        <label>Actual RPE<select id="edRpe"></select></label>
+      </div>
+      <label class="check"><input type="checkbox" id="edWholeSet" checked> Apply lift & load to the whole set</label>
+      <div class="row gap"><button id="edSave" class="primary grow">Save</button><button id="edDelete" class="danger">Delete rep</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="demo-data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "Bar Tracker",
+  "short_name": "Bar Tracker",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0f1114",
+  "theme_color": "#0f1114",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

@@ -83,6 +83,23 @@
         <button id="btnAddLift" class="ghost">Add</button>
       </div>
     </div>
+    <div class="card">
+      <h3>Calibrate from a training log</h3>
+      <p class="muted small">Skip the calibration sets: import your existing log (CSV, Excel, or rows pasted from Google Sheets / Notes). Each set needs <b>lift, weight, reps</b> and <b>RPE or RIR</b>; a date and bar speed help if you have them. The app's own CSV export works too.</p>
+      <div class="row gap wrap">
+        <label class="grow">Log file<input id="impFile" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.ods"></label>
+        <label>Weights in<select id="impUnit"><option value="auto">auto</option><option value="kg">kg</option><option value="lb">lb</option></select></label>
+      </div>
+      <details class="imppaste"><summary class="small">or paste rows</summary>
+        <textarea id="impPaste" rows="5" placeholder="lift, weight, reps, rpe&#10;squat, 315 lb, 5, 8&#10;squat, 335 lb, 3, 9"></textarea>
+        <button id="btnImpPaste" class="ghost">Read pasted rows</button>
+      </details>
+      <div id="impResult"></div>
+      <div class="row gap wrap">
+        <button id="btnImpApply" class="primary grow" style="display:none">Apply to ticked lifts</button>
+        <button id="btnImpTemplate" class="ghost">Template</button>
+      </div>
+    </div>
   </section>
 
   <!-- ================= DEVICE ================= -->
@@ -99,6 +116,22 @@
         <button id="btnSleep" class="ghost grow">Power off tracker</button>
       </div>
       <div class="row gap"><button id="btnDisconnect" class="ghost grow">Disconnect</button></div>
+    </div>
+    <div class="card">
+      <h3>Firmware update</h3>
+      <div id="fwInfo" class="small"></div>
+      <div id="fwBar" class="fwbar" style="display:none"><div id="fwBarFill"></div></div>
+      <div class="row gap wrap">
+        <button id="btnFwUpdate" class="primary grow" style="display:none">Install</button>
+        <button id="btnFwCancel" class="danger grow" style="display:none">Cancel update</button>
+      </div>
+      <div id="fwFileRow" class="row" style="display:none"><label class="small">Install a .bin file from this phone (testing)<input id="fwFile" type="file" accept=".bin,application/octet-stream"></label></div>
+    </div>
+    <div class="card">
+      <h3>Ignored movements</h3>
+      <p class="muted small">If a rep was skipped, screenshot this list: it shows why the tracker rejected it.</p>
+      <div id="ignList"></div>
+      <div class="row gap"><button id="btnClearIgn" class="ghost">Clear list</button></div>
     </div>
     <div class="card">
       <h3>On this phone</h3>

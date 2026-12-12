@@ -127,3 +127,12 @@ input[type=range]{padding:0;background:none;border:0;clip-path:none;accent-color
 #topbar{font-size:12px}#topbar span{white-space:nowrap}.meta{gap:10px;overflow:hidden}
 .sheethead{font-size:14px}#plTitle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;text-align:center;padding:0 6px}
 .sheethead button{padding:10px 12px}
+
+.ignrow{display:flex;flex-direction:column;gap:2px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}.ignrow:last-child{border:0}
+.fwbar{height:8px;background:var(--card2);margin:10px 0}.fwbar div{height:100%;width:0;background:var(--accent);transition:width .2s}
+#fwFile{font-size:12px;padding:6px;clip-path:none}
+.imppaste{margin:8px 0}.imppaste summary{cursor:pointer;color:var(--muted);font-family:var(--font);text-transform:uppercase;letter-spacing:.06em}
+#impPaste{width:100%;margin:8px 0;font-size:14px;clip-path:none;border:0;border-bottom:2px solid var(--line);font-family:ui-monospace,Menlo,monospace}
+#impFile{font-size:12px;padding:6px;clip-path:none}
+.improw{align-items:flex-start;border-bottom:1px solid var(--line);padding:8px 0;text-transform:none;letter-spacing:0;color:var(--text);font-family:inherit}
+.improw input{margin-top:3px}

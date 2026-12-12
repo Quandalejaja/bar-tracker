@@ -6,6 +6,7 @@
 const SVC = '8c3f0001-5e7a-4b1e-9d2c-6a1f0b0c7e01';
 const RX  = '8c3f0002-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // app -> tracker (write)
 const TX  = '8c3f0003-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // tracker -> app (notify)
+const OTA = '8c3f0004-5e7a-4b1e-9d2c-6a1f0b0c7e01';   // firmware image chunks (fw 3.4+)
 
 // Starting RPE-model values per lift (README 2.6). mvt: m/s at 1RM, d: m/s lost per rep, k: m/s per %1RM
 const DEFAULT_LIFTS = [
@@ -153,8 +154,205 @@ function calibrate(liftName) {
   const d = sxy / sxx, mvt = my - d * mx;
   if (!(d > 0.005) || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
   const L = liftCfg(liftName);
-  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true;
+  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true; L.calSrc = 'tracker';
   return { ok: true, n, d: L.d, mvt: L.mvt };
+}
+
+/* =====================================================================
+ *  Calibrate from a training log (CSV / Excel / pasted rows) -- no tracker sets needed
+ *
+ *  Any log with lift, weight, reps and RPE (or RIR) per set:
+ *    reps to failure  RTF = reps + RIR,  and  weight = e1RM x (1 - b x (RTF - 1))
+ *    A weighted least-squares fit (recent sets count more) gives YOUR e1RM and b, the %1RM
+ *    each rep in reserve is worth (Brzycki's average is 2.78 %). Then d = b x 100 x k.
+ *  If the log also has bar speeds (this app's CSV export, other VBT apps), speed vs RIR is
+ *  fitted directly: v = MVT + d x RIR, the same fit as "Calibrate from my RPEs".
+ *  Without speeds MVT stays the research value: a few RPEs logged with the tracker fix that.
+ * ===================================================================== */
+const IMP = { rows: null, result: null };
+
+function splitCsv(text) {
+  const first = text.split(/\r?\n/).find((l) => l.trim()) || '';
+  const delim = ['\t', ';', ','].map((d) => [d, first.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === delim) { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return { rows: rows.filter((r) => r.some((x) => String(x).trim())), delim };
+}
+
+async function loadXlsx() {
+  if (window.XLSX) return window.XLSX;
+  await new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = 'xlsx.full.min.js';                       // SheetJS, shipped with the app, loaded only when needed
+    sc.onload = res; sc.onerror = () => rej(new Error('Excel reader missing (xlsx.full.min.js); or save the sheet as CSV'));
+    document.head.appendChild(sc);
+  });
+  return window.XLSX;
+}
+
+async function readLogFile(file) {
+  if (/\.(xlsx|xls|ods)$/i.test(file.name)) {
+    const X = await loadXlsx();
+    const wb = X.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+    let all = [];                                     // every sheet whose header looks like a log
+    for (const name of wb.SheetNames) {
+      const rows = X.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: false, dateNF: 'yyyy-mm-dd' });
+      if (rows.length > 1) all = all.concat(parseLog(rows, ','));
+    }
+    return all;
+  }
+  const { rows, delim } = splitCsv(await file.text());
+  return parseLog(rows, delim);
+}
+
+const numIn = (v, decComma) => {
+  if (v == null) return NaN;
+  let s = String(v).trim(); if (decComma) s = s.replace(',', '.');
+  const m = s.match(/-?\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : NaN;
+};
+
+// header row -> which column is what (first row that names a weight and reps column)
+function parseLog(rows, delim) {
+  const decComma = delim === ';';
+  let hi = rows.findIndex((r) => r.some((x) => /weight|load|kg|lb/i.test(x)) && r.some((x) => /rep/i.test(x)));
+  if (hi < 0) return [];
+  const H = rows[hi].map((x) => String(x || '').toLowerCase().trim());
+  const col = (re, not) => H.findIndex((x) => re.test(x) && !(not && not.test(x)));
+  const C = {
+    lift: col(/lift|exercise|movement|^name$/), date: col(/date|day|time/),
+    w: col(/weight|load|^kg$|^lbs?$|load_kg/, /load_lb|e1rm|1rm|bodyweight|bw/), wlb: col(/load_lb/),
+    unit: col(/^unit/), reps: col(/^reps?$|rep(s)? done|^n$|reps/, /est|target|in reserve/),
+    rpe: col(/actual_rpe|actual rpe|^rpe$|rpe/, /est|target|plan/), rir: col(/rir|in reserve/, /target|plan/),
+    v: col(/mcv|velocity|speed|m\/s|mean vel/, /peak|max|min/),
+  };
+  if (C.lift < 0 || (C.w < 0 && C.wlb < 0) || C.reps < 0 || (C.rpe < 0 && C.rir < 0)) return [];
+  const headUnit = C.w >= 0 && /lb/.test(H[C.w]) ? 'lb' : C.w >= 0 && /kg/.test(H[C.w]) ? 'kg' : null;
+  const out = [];
+  for (const r of rows.slice(hi + 1)) {
+    const lift = String(r[C.lift] || '').trim(); if (!lift) continue;
+    let reps = r[C.reps] != null ? String(r[C.reps]) : '';
+    const sx = reps.match(/(\d+)\s*[x×]\s*(\d+)/); reps = sx ? +sx[2] : numIn(reps, decComma);   // "3x5" = 5 reps
+    let rpe = C.rpe >= 0 ? numIn(r[C.rpe], decComma) : NaN;
+    if (!(rpe >= 5 && rpe <= 10) && C.rir >= 0) { const rir = numIn(r[C.rir], decComma); if (rir >= 0 && rir <= 5) rpe = 10 - rir; }
+    let w, unitCell = '';
+    if (C.w >= 0) { w = numIn(r[C.w], decComma); unitCell = String(r[C.w] || '') + ' ' + String(C.unit >= 0 ? r[C.unit] || '' : ''); }
+    let u = /lb/i.test(unitCell) ? 'lb' : /kg/i.test(unitCell) ? 'kg' : headUnit;
+    if (!(w > 0) && C.wlb >= 0) { w = numIn(r[C.wlb], decComma); u = 'lb'; }
+    const v = C.v >= 0 ? numIn(r[C.v], decComma) : NaN;
+    const t = C.date >= 0 ? Date.parse(r[C.date]) : NaN;
+    if (!(w > 0) || !(reps >= 1 && reps <= 20) || !(rpe >= 5 && rpe <= 10)) continue;
+    out.push({ lift, w, u, reps, rpe, v: v > 0.02 && v < 2.5 ? v : NaN, t: isNaN(t) ? null : t });
+  }
+  return out;
+}
+
+// exercise name -> one of the app's lifts (longest name contained wins: "front squat" before "squat")
+function matchLift(name) {
+  const n = name.toLowerCase();
+  const hits = S.settings.lifts.filter((L) => n.includes(L.name)).sort((a, b) => b.name.length - a.name.length);
+  if (hits.length) return hits[0].name;
+  if (/bench/.test(n)) return liftCfg('bench') && 'bench';
+  if (/dead|dl\b/.test(n)) return 'deadlift';
+  return null;
+}
+
+function fitLog(sets, k) {
+  const now = Date.now();
+  const pts = sets.map((s) => ({ x: s.reps + (10 - s.rpe) - 1, y: s.kg, wt: s.t ? Math.pow(0.5, Math.max(0, now - s.t) / (42 * 864e5)) : 1 }))
+    .filter((p) => p.x <= 12);                          // 13+ reps to failure: too far from a max to say much
+  if (pts.length < 2) return null;
+  const W = pts.reduce((a, p) => a + p.wt, 0), mx = pts.reduce((a, p) => a + p.wt * p.x, 0) / W, my = pts.reduce((a, p) => a + p.wt * p.y, 0) / W;
+  let sxy = 0, sxx = 0;
+  for (const p of pts) { sxy += p.wt * (p.x - mx) * (p.y - my); sxx += p.wt * (p.x - mx) ** 2; }
+  let E, b, fitted = false;
+  if (sxx > 0.5 * W && pts.length >= 3) {             // a real spread of rep ranges / RPEs: fit both
+    const slope = sxy / sxx; E = my - slope * mx; b = -slope / E; fitted = b >= 0.015 && b <= 0.045 && E > 0;
+  }
+  if (!fitted) { b = 0.0278; E = pts.reduce((a, p) => a + p.wt * p.y / (1 - b * p.x), 0) / W; }   // Brzycki average
+  return { e1rm: E, b, fitted, n: pts.length, d: +(b * 100 * k).toFixed(4) };
+}
+
+function fitSpeed(sets) {
+  const pts = sets.filter((s) => s.v > 0).map((s) => ({ x: 10 - s.rpe, y: s.v }));
+  if (pts.length < 3 || new Set(pts.map((p) => p.x)).size < 2) return null;
+  const n = pts.length, mx = pts.reduce((a, p) => a + p.x, 0) / n, my = pts.reduce((a, p) => a + p.y, 0) / n;
+  let sxy = 0, sxx = 0;
+  for (const p of pts) { sxy += (p.x - mx) * (p.y - my); sxx += (p.x - mx) ** 2; }
+  const d = sxy / sxx, mvt = my - d * mx;
+  return d > 0.005 && d < 0.2 && mvt > 0.03 && mvt < 0.8 ? { d: +d.toFixed(4), mvt: +mvt.toFixed(3), n } : null;
+}
+
+function analyzeLog(rows) {
+  const fallbackUnit = $('impUnit').value === 'auto' ? unit() : $('impUnit').value;
+  const by = new Map(), skipped = new Map(), names = new Map();
+  for (const r of rows) {
+    const lift = matchLift(r.lift);
+    if (!lift) { skipped.set(r.lift, (skipped.get(r.lift) || 0) + 1); continue; }
+    const kg = toKg(r.w, r.u || fallbackUnit);
+    if (!by.has(lift)) by.set(lift, []);
+    by.get(lift).push({ ...r, kg });
+    if (!names.has(lift)) names.set(lift, new Set());
+    names.get(lift).add(r.lift.trim().toLowerCase());
+  }
+  const res = [];
+  for (const [lift, sets] of by) {
+    const L = liftCfg(lift), log = fitLog(sets, L.k), speed = fitSpeed(sets);
+    if (log || speed) res.push({ lift, sets: sets.length, log, speed, use: true, names: [...names.get(lift)] });
+  }
+  return { res, skipped: [...skipped.entries()] };
+}
+
+function renderImport() {
+  const R = IMP.result, el = $('impResult');
+  if (!R) { el.innerHTML = ''; $('btnImpApply').style.display = 'none'; return; }
+  if (!R.res.length) {
+    el.innerHTML = `<p class="small">No usable sets found. Each set needs a lift name, weight, reps and an RPE or RIR. ${R.skipped.length ? 'Unmatched lift names: ' + R.skipped.map(([n, c]) => `${n} (${c})`).join(', ') + '. Add them under Lifts with the same name, then import again.' : ''}</p>`;
+    $('btnImpApply').style.display = 'none'; return;
+  }
+  el.innerHTML = R.res.map((x, i) => {
+    const L = liftCfg(x.lift), lines = [];
+    if (x.log) lines.push(`e1RM <b>${wtShort(x.log.e1rm)}</b> · ${x.log.fitted ? `<b>${(x.log.b * 100).toFixed(1)} %</b> of 1RM per rep in reserve` : `per-rep value: average (2.78 %) - log a wider range of reps/RPEs to personalize`}`);
+    if (x.speed) lines.push(`From bar speeds: MVT <b>${x.speed.mvt} m/s</b> (was ${L.mvt}), d <b>${x.speed.d}</b> m/s per rep`);
+    else if (x.log) lines.push(`d <b>${x.log.d}</b> m/s per rep (was ${perRepLoss(L).toFixed(4)}) · MVT stays ${L.mvt} m/s (no speeds in the log)`);
+    return `<label class="check improw"><input type="checkbox" data-i="${i}" ${x.use ? 'checked' : ''}><span><b>${x.lift}</b> <span class="muted small">${x.sets} sets: ${x.names.join(', ')}</span><br><span class="small">${lines.join('<br>')}</span></span></label>`;
+  }).join('') + (R.skipped.length ? `<p class="muted small">Skipped (no matching lift): ${R.skipped.map(([n, c]) => `${n} (${c})`).join(', ')}</p>` : '');
+  el.querySelectorAll('input[type=checkbox]').forEach((cb) => (cb.onchange = () => { R.res[+cb.dataset.i].use = cb.checked; }));
+  $('btnImpApply').style.display = '';
+}
+
+async function importRows(rows) {
+  IMP.rows = rows;
+  IMP.result = analyzeLog(rows);
+  renderImport();
+}
+
+async function applyImport() {
+  const R = IMP.result; if (!R) return;
+  const done = [];
+  for (const x of R.res.filter((x) => x.use)) {
+    const L = liftCfg(x.lift);
+    if (x.log) L.e1rm = +x.log.e1rm.toFixed(1);
+    if (x.speed) Object.assign(L, { mvt: x.speed.mvt, d: x.speed.d, cal: true, calSrc: 'logvel' });
+    else if (x.log && x.log.fitted) Object.assign(L, { d: x.log.d, cal: true, calSrc: 'log' });
+    done.push(x.lift);
+  }
+  await saveSettings(); sendLift(); renderLifts(); renderLiftSelects();
+  IMP.result = null; renderImport();
+  toast(done.length ? `Calibrated from your log: ${done.join(', ')}` : 'Nothing applied', 4000);
+}
+
+function templateCsv() {
+  const csv = 'date,lift,weight,unit,reps,rpe,rir,velocity_mps\n2026-12-01,squat,140,kg,5,8,,\n2026-12-01,squat,150,kg,3,9,,\n2026-12-03,bench,100,kg,8,,2,\n2026-12-05,deadlift,405,lb,1,9.5,,0.21\n';
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'training_log_template.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
 /* =====================================================================
@@ -177,6 +375,7 @@ class BleLink {
     const svc = await server.getPrimaryService(SVC);
     this.rx = await svc.getCharacteristic(RX);
     this.tx = await svc.getCharacteristic(TX);
+    try { this.ota = await svc.getCharacteristic(OTA); } catch (e) { this.ota = null; }   // older firmware: no updates
     this.buf = '';
     this.tx.addEventListener('characteristicvaluechanged', (e) => this.onData(e.target.value));
     await this.tx.startNotifications();
@@ -207,6 +406,11 @@ class BleLink {
       return (this.rx.writeValueWithResponse ? this.rx.writeValueWithResponse(data) : this.rx.writeValue(data));
     }).catch((e) => console.warn('write failed', e));
     return this.wq;
+  }
+  async otaWrite(bytes) {                                  // one firmware chunk (no response = fast)
+    const c = this.ota;
+    if (!c || !this.device.gatt.connected) throw new Error('tracker disconnected');
+    return c.writeValueWithoutResponse ? c.writeValueWithoutResponse(bytes) : c.writeValue(bytes);
   }
   disconnect() { this.want = false; if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); this.onState('off'); }
 }
@@ -298,7 +502,7 @@ async function handleMsg(m) {
       // filmed the set: Bluetooth stayed up but the live messages were lost) -> fetch them from its log.
       if (!first && real() && m.last > S.maxSeen && !S.syncing && !m.sync && Date.now() - (S.lastSyncReq || 0) > 4000) requestSync();
       if (first) await fixTimestamps();
-      renderTop(); renderTiles(); if (isView('device')) renderDevice();
+      renderTop(); renderTiles(); if (isView('device') && !FW.run) renderDevice();
       break;
     }
     case 'l':
@@ -324,10 +528,16 @@ async function handleMsg(m) {
     }
     case 'ign':
       $('ignNote').textContent = 'ignored: ' + m.why;
+      S.ignLog = [{ ts: Date.now(), why: m.why, rom: m.rom, pv: m.pv, spin: m.spin }, ...(S.ignLog || [])].slice(0, 30);
+      DB.put('kv', { k: 'ignlog', v: S.ignLog });
+      if (isView('device')) renderDevice();
       clearTimeout(S.ignT); S.ignT = setTimeout(() => ($('ignNote').textContent = ''), 6000);
       break;
     case 'sync':
       S.syncing = true; renderTop();
+      break;
+    case 'ota':
+      otaMsg(m);
       break;
     case 'syncdone':
       S.syncing = false;
@@ -518,7 +728,7 @@ function renderLifts() {
   $('liftList').innerHTML = S.settings.lifts.map((L, i) => {
     const logged = [...S.reps.values()].filter((r) => effLift(r) === L.name && r.actualRpe != null).length;
     return `<div class="liftrow" data-i="${i}">
-      <div><b>${L.name}</b>${L.cal ? '<span class="badge">calibrated</span>' : ''} <span class="muted small">${logged} rep${logged === 1 ? '' : 's'} with actual RPE</span></div>
+      <div><b>${L.name}</b>${L.cal ? `<span class="badge">${{ log: 'from log', logvel: 'from log + speed' }[L.calSrc] || 'calibrated'}</span>` : ''} <span class="muted small">${logged} rep${logged === 1 ? '' : 's'} with actual RPE</span></div>
       <div class="row">
         <label>MVT m/s<input data-f="mvt" type="number" step="0.01" value="${L.mvt}"></label>
         <label>d m/s/rep<input data-f="d" type="number" step="0.005" value="${L.d}"></label>
@@ -533,7 +743,7 @@ function renderLifts() {
     row.querySelectorAll('input').forEach((inp) => (inp.onchange = async () => {
       const v = parseFloat(inp.value);
       L[inp.dataset.f] = inp.dataset.f === 'e1rm' ? wtFromInput(inp.value) : isNaN(v) ? 0 : v;
-      if (inp.dataset.f !== 'e1rm') L.cal = false;
+      if (inp.dataset.f !== 'e1rm') { L.cal = false; L.calSrc = undefined; }
       await saveSettings(); sendLift(); renderLifts();
     }));
     row.querySelectorAll('button').forEach((b) => (b.onclick = async () => {
@@ -543,7 +753,7 @@ function renderLifts() {
         else toast(res.bad ? 'Those RPEs don\'t fit a clear trend yet — log a wider range (e.g. RPE 6 to 10).' : `Need at least 3 reps with actual RPE at 2+ different RPEs (have ${res.n}).`, 4500);
       } else if (b.dataset.a === 'reset') {
         const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
-        Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false });
+        Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false, calSrc: undefined });
       } else if (b.dataset.a === 'rm') {
         S.settings.lifts.splice(+row.dataset.i, 1);
         if (S.settings.lift === L.name) S.settings.lift = 'squat';
@@ -553,7 +763,15 @@ function renderLifts() {
   });
 }
 
+function renderIgnored() {
+  const L = S.ignLog || [];
+  $('ignList').innerHTML = L.length ? L.map((e) => `<div class="ignrow"><span class="mono muted">${new Date(e.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</span>
+      <span>${e.why}</span><span class="mono muted">rise ${Math.round(e.rom * 100)} cm · peak ${fmt(e.pv)} m/s · spin ${fmt(e.spin, 1)}</span></div>`).join('')
+    : '<p class="muted small">Nothing ignored yet. Movements the tracker decides are not reps show up here, with the reason.</p>';
+}
+
 function renderDevice() {
+  renderIgnored(); renderFirmware();
   const s = S.status;
   const rows = s && S.linkState === 'on' ? [
     ['Firmware', s.fw], ['Sensor', s.sensor ? 'OK' : 'NOT FOUND'], ['Battery', s.bat < 0 ? 'USB / none' : `${s.bat}% (${(s.mv / 1000).toFixed(2)} V)`],
@@ -718,6 +936,106 @@ function playerTick(ts) {
 function updatePlayBtn() { $('plPlay').textContent = P.playing ? '❚❚' : '▶'; }
 
 /* =====================================================================
+ *  Firmware update over Bluetooth (tracker fw 3.4+)
+ *  Release: put the .bin + version.json in firmware/ next to this app (README "Releasing firmware").
+ * ===================================================================== */
+const FW = { latest: null, run: null };
+const verNum = (v) => String(v || '0').split(/[^0-9]+/).filter(Boolean).map(Number);
+function verNewer(a, b) {                              // is a newer than b?
+  const x = verNum(a), y = verNum(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0; }
+  return false;
+}
+async function checkFirmware() {
+  try {
+    const r = await fetch('firmware/version.json', { cache: 'no-store' });
+    if (r.ok) FW.latest = await r.json();
+  } catch (e) { /* offline or no release published */ }
+  if (isView('device')) renderFirmware();
+}
+function renderFirmware() {
+  const s = S.status, on = S.linkState === 'on' && s && real(), L = FW.latest, run = FW.run;
+  let html;
+  if (run) html = `<b>${run.label}</b>`;
+  else if (!on) html = 'Connect the tracker to check for updates.';
+  else if (!s.ota) html = `This tracker runs ${s.fw}, which can't update over Bluetooth yet. Install firmware 3.4 or newer once with a USB cable; after that, updates come through here.`;
+  else if (L && verNewer(L.fw, s.fw)) html = `<b>Update available: ${L.fw}</b> (tracker has ${s.fw})${L.notes ? `<div class="small muted" style="margin-top:4px">${L.notes}</div>` : ''}`;
+  else html = `Up to date (${s.fw}).`;
+  $('fwInfo').innerHTML = html;
+  $('fwBar').style.display = run ? '' : 'none';
+  if (run) $('fwBarFill').style.width = Math.round((run.pct || 0) * 100) + '%';
+  $('btnFwUpdate').style.display = !run && on && s.ota && L && verNewer(L.fw, s.fw) ? '' : 'none';
+  $('btnFwUpdate').textContent = L ? `Install ${L.fw}` : 'Install';
+  $('btnFwCancel').style.display = run ? '' : 'none';
+  $('fwFileRow').style.display = !run && on && s.ota ? '' : 'none';
+}
+function fwStatus(label, pct) { if (FW.run) { FW.run.label = label; if (pct != null) FW.run.pct = pct; } renderFirmware(); }
+
+function otaMsg(m) {
+  const r = FW.run; if (!r) return;
+  if (m.s === 'confirm') fwStatus('Tap the button on the tracker to accept (30 s). Its light is blinking orange/white.');
+  else if (m.s === 'ready') r.resolveReady && r.resolveReady();
+  else if (m.s === 'ack') { r.acked = Math.max(r.acked, m.off); r.lastAck = Date.now(); }
+  else if (m.s === 'resend') { r.next = m.off; r.acked = Math.min(r.acked, m.off); r.lastAck = Date.now(); }
+  else if (m.s === 'done') r.resolveDone && r.resolveDone();
+  else if (m.s === 'err') { r.error = m.why || 'update failed'; r.rejectAll && r.rejectAll(new Error(r.error)); }
+}
+const waitUntil = (fn, ms) => new Promise((res, rej) => {
+  const t0 = Date.now(), iv = setInterval(() => { if (fn()) { clearInterval(iv); res(); } else if (Date.now() - t0 > ms) { clearInterval(iv); rej(new Error('timeout')); } }, 100);
+});
+
+async function runFirmwareUpdate(buf, ver) {
+  if (FW.run) return;
+  if (!(S.link instanceof BleLink) || !S.link.ota || !S.status || !S.status.ota) { toast('Connect a tracker with firmware 3.4 or newer first.'); return; }
+  if (!confirm(`Install firmware ${ver} on the tracker?\n\n- Takes about 1-3 minutes. Keep this app open and the phone near the tracker.\n- Your reps are synced first and stay on the tracker.\n- You'll be asked to tap the tracker's button.\n- If anything goes wrong, the current firmware keeps running.`)) return;
+  const size = buf.byteLength, CH = 176;               // 176 data + 4 offset bytes: fits every phone's packet size
+  const r = FW.run = { label: 'Syncing reps first...', pct: 0, acked: 0, next: 0, lastAck: Date.now() };
+  let lock = null;
+  try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) { /* not supported */ }
+  const stop = new Promise((_, rej) => { r.rejectAll = rej; });
+  stop.catch(() => {});
+  try {
+    renderFirmware();
+    if (S.status.last > S.status.acked) { requestSync(); await Promise.race([waitUntil(() => !S.syncing && S.status.last <= S.status.acked, 30000).catch(() => {}), stop]); }
+    fwStatus('Asking the tracker...');
+    const ready = new Promise((res) => { r.resolveReady = res; });
+    S.link.send({ c: 'ota_begin', size });
+    await Promise.race([ready, stop, sleep(40000).then(() => { throw new Error('the tracker did not answer'); })]);
+    fwStatus('Sending firmware...', 0);
+    const bytes = new Uint8Array(buf), WINDOW = 12 * 1024;
+    while (r.acked < size) {
+      if (r.error) throw new Error(r.error);
+      if (S.linkState !== 'on') throw new Error('tracker disconnected');
+      if (r.next < size && r.next - r.acked < WINDOW) {
+        const n = Math.min(CH, size - r.next), pkt = new Uint8Array(4 + n);
+        new DataView(pkt.buffer).setUint32(0, r.next, true);
+        pkt.set(bytes.subarray(r.next, r.next + n), 4);
+        await S.link.otaWrite(pkt);
+        r.next += n;
+      } else {
+        await sleep(15);
+        if (Date.now() - r.lastAck > 4000) { r.next = r.acked; r.lastAck = Date.now(); }   // nothing heard: resend from the last ack
+      }
+      const pct = r.acked / size;
+      if (pct - (r.shown || 0) > 0.01 || r.acked >= size) { r.shown = pct; fwStatus(`Sending firmware... ${Math.round(pct * 100)}%`, pct); }
+    }
+    fwStatus('Checking and installing...', 1);
+    const done = new Promise((res) => { r.resolveDone = res; });
+    S.link.send({ c: 'ota_end' });
+    await Promise.race([done, stop, sleep(30000).then(() => { throw new Error('no confirmation from the tracker'); })]);
+    FW.run = null;
+    toast(`Firmware ${ver} installed. The tracker is restarting and will reconnect.`, 6000);
+  } catch (e) {
+    if (S.link && S.linkState === 'on' && !r.error) S.link.send({ c: 'ota_abort' });
+    FW.run = null;
+    toast(`Update stopped: ${e.message}. The tracker kept its current firmware.`, 7000);
+  } finally {
+    if (lock) lock.release().catch(() => {});
+    renderFirmware();
+  }
+}
+
+/* =====================================================================
  *  Export CSV (for vbt_analyze.py / Excel)
  * ===================================================================== */
 function exportCsv() {
@@ -778,6 +1096,34 @@ function wire() {
     if (S.link && confirm(`Erase the tracker's whole log?${unsynced ? `\n${unsynced} reps are NOT synced and will be lost.` : ''}`)) S.link.send({ c: 'clear', all: 1 });
   };
   $('btnSleep').onclick = () => S.link && S.link.send({ c: 'sleep' });
+  $('btnFwUpdate').onclick = async () => {
+    const L = FW.latest;
+    if (!L) return;
+    try {
+      const r = await fetch('firmware/' + (L.bin || 'barbell_tracker.ino.bin'), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      await runFirmwareUpdate(await r.arrayBuffer(), L.fw);
+    } catch (e) { toast('Could not download the firmware: ' + e.message, 5000); }
+  };
+  $('btnFwCancel').onclick = () => {
+    if (!FW.run) return;
+    if (S.link && S.linkState === 'on') S.link.send({ c: 'ota_abort' });
+    FW.run.error = 'cancelled'; FW.run.rejectAll(new Error('cancelled'));
+  };
+  $('fwFile').onchange = async () => {
+    const f = $('fwFile').files[0]; $('fwFile').value = '';
+    if (f) await runFirmwareUpdate(await f.arrayBuffer(), f.name);
+  };
+  $('impFile').onchange = async () => {
+    const f = $('impFile').files[0]; $('impFile').value = '';
+    if (!f) return;
+    try { await importRows(await readLogFile(f)); } catch (e) { toast('Could not read the file: ' + e.message, 5000); }
+  };
+  $('btnImpPaste').onclick = () => { const { rows, delim } = splitCsv($('impPaste').value); importRows(parseLog(rows, delim)); };
+  $('impUnit').onchange = () => { if (IMP.rows) importRows(IMP.rows); };
+  $('btnImpApply').onclick = applyImport;
+  $('btnImpTemplate').onclick = templateCsv;
+  $('btnClearIgn').onclick = async () => { S.ignLog = []; await DB.put('kv', { k: 'ignlog', v: [] }); renderIgnored(); };
   $('btnWipeApp').onclick = async () => {
     if (!confirm('Delete every workout stored on this phone? (The tracker\'s own log is not touched.)')) return;
     await DB.clear('reps'); S.reps.clear(); S.settings.cursor = 0; await saveSettings(); renderHistory(); renderDevice(); renderCurSet();
@@ -827,6 +1173,7 @@ async function init() {
   if (st && st.v) S.settings = { ...S.settings, ...st.v };
   for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
   for (const r of await DB.all('reps')) S.reps.set(r.key, r);
+  const ig = await DB.get('kv', 'ignlog'); S.ignLog = (ig && ig.v) || [];
   wire(); renderLiftSelects(); renderTop(); renderTiles();
   if (!navigator.bluetooth) $('btHelp').innerHTML = /iPhone|iPad/.test(navigator.userAgent)
     ? 'iPhone: Safari can\'t use Bluetooth from a web page. Open this page in the free <b>Bluefy</b> browser.'
@@ -835,6 +1182,8 @@ async function init() {
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   if (new URLSearchParams(location.search).has('demo')) connect(true);
   // back from the camera / another app: catch up on anything recorded meanwhile
+  checkFirmware();
+  window.addEventListener('beforeunload', (e) => { if (FW.run) { e.preventDefault(); e.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && real()) requestSync(); });
 }
 init();

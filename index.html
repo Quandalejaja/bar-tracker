@@ -90,7 +90,17 @@
         <label class="grow">Log file<input id="impFile" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.ods"></label>
         <label>Weights in<select id="impUnit"><option value="auto">auto</option><option value="kg">kg</option><option value="lb">lb</option></select></label>
       </div>
-      <details class="imppaste"><summary class="small">or paste rows</summary>
+      <details class="imppaste" id="manBox" open><summary class="small">or enter sets here <span id="manCount" class="muted"></span></summary>
+        <p class="muted small">One line per set: lift, weight (in your app units), reps, RPE (10 = nothing left, 8 = 2 reps left), and bar speed if you know it. Saved on this phone until you clear it.</p>
+        <div class="manhead"><span>Lift</span><span>Weight</span><span>Reps</span><span>RPE</span><span>Speed</span><span></span></div>
+        <div id="manRows"></div>
+        <div class="row gap">
+          <button id="btnManAdd" class="ghost grow">+ Add set</button>
+          <button id="btnManClear" class="ghost">Clear</button>
+        </div>
+        <div class="row"><button id="btnManUse" class="primary grow">Calibrate from these sets</button></div>
+      </details>
+      <details class="imppaste" id="impPasteBox"><summary class="small">or paste rows</summary>
         <textarea id="impPaste" rows="5" placeholder="lift, weight, reps, rpe&#10;squat, 315 lb, 5, 8&#10;squat, 335 lb, 3, 9"></textarea>
         <button id="btnImpPaste" class="ghost">Read pasted rows</button>
       </details>
@@ -116,6 +126,8 @@
         <button id="btnSleep" class="ghost grow">Power off tracker</button>
       </div>
       <div class="row gap"><button id="btnDisconnect" class="ghost grow">Disconnect</button></div>
+      <label class="check"><input type="checkbox" id="bootFxToggle" checked> Boot-up / boot-down animation and sound</label>
+      <div class="row gap"><button id="btnFxTest" class="ghost grow">Test animation</button><span class="muted small">App <span id="appVer"></span></span></div>
     </div>
     <div class="card">
       <h3>Firmware update</h3>
@@ -186,6 +198,22 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
+
+<!-- boot up / boot down overlay (tap to skip) -->
+<div id="boot" class="boot" style="display:none" aria-hidden="true">
+  <div class="bootcore">
+    <svg viewBox="0 0 200 200" class="bootring">
+      <circle cx="100" cy="100" r="86" class="ring1"/>
+      <circle cx="100" cy="100" r="70" class="ring2"/>
+      <path d="M78 70 L104 100 L78 130 M100 70 L126 100 L100 130" class="chev"/>
+    </svg>
+    <div id="bootTitle" class="boottitle">SYSTEM ONLINE</div>
+    <div id="bootSub" class="bootsub"></div>
+    <div class="bootbar"><i></i></div>
+    <div id="bootLines" class="bootlines"></div>
+  </div>
+  <div class="bootscan"></div>
+</div>
 
 <script src="demo-data.js"></script>
 <script src="app.js"></script>

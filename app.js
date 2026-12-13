@@ -517,6 +517,61 @@ class DemoLink {
 }
 
 /* =====================================================================
+ *  Boot up / boot down: mecha HUD animation + synthesized sound on connect / disconnect
+ *  (Web Audio, no sound files). Tap the overlay to skip. Off switch in the Tracker tab.
+ * ===================================================================== */
+const FX = { ctx: null, timer: null, quiet: false };
+const fxOn = () => S.settings.bootFx !== false;
+function audio() {                                     // must first be created inside a tap (iOS rule)
+  try {
+    if (!FX.ctx) FX.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (FX.ctx.state === 'suspended') FX.ctx.resume();
+  } catch (e) { FX.ctx = null; }
+  return FX.ctx;
+}
+function tone(t0, dur, f0, f1, type = 'sawtooth', vol = 0.12, cutoff = 2400) {
+  const a = FX.ctx; if (!a) return;
+  const o = a.createOscillator(), g = a.createGain(), lp = a.createBiquadFilter();
+  o.type = type; lp.type = 'lowpass'; lp.frequency.value = cutoff;
+  o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(Math.max(f1, 20), t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + Math.min(0.03, dur / 4));
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(lp); lp.connect(g); g.connect(a.destination); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function bootSound(up) {
+  const a = audio(); if (!a || a.state !== 'running') return;
+  const t = a.currentTime + 0.02;
+  if (up) {
+    tone(t, 0.55, 90, 900, 'sawtooth', 0.10, 1800);              // spin-up whine
+    tone(t + 0.12, 0.45, 45, 180, 'square', 0.05, 400);          // reactor hum
+    [1320, 1760, 1320, 2200].forEach((f, i) => tone(t + 0.6 + i * 0.07, 0.06, f, f, 'square', 0.05, 5000));   // HUD chirps
+    [440, 660, 880].forEach((f) => tone(t + 0.95, 0.7, f, f * 1.003, 'triangle', 0.07, 6000));            // "online" chord
+  } else {
+    [880, 660].forEach((f, i) => tone(t + i * 0.08, 0.08, f, f, 'square', 0.05, 5000));                  // two blips
+    tone(t + 0.15, 0.8, 700, 45, 'sawtooth', 0.10, 1500);        // spin-down
+    tone(t + 0.85, 0.35, 70, 35, 'sine', 0.18, 300);             // thump
+  }
+}
+function bootFx(up) {
+  if (!fxOn() || FX.quiet || document.visibilityState !== 'visible') return;
+  const el = $('boot'), s = S.status;
+  clearTimeout(FX.timer);
+  el.className = 'boot ' + (up ? 'up' : 'down');
+  $('bootTitle').textContent = up ? 'SYSTEM ONLINE' : 'LINK TERMINATED';
+  $('bootSub').textContent = up
+    ? (S.link instanceof DemoLink ? 'DEMO UNIT // SIMULATION' : 'BAR TRACKER // IMU SYNC // BLE LINK')
+    : 'SAVING STATE // POWERING DOWN';
+  const lines = up ? ['IMU ......... OK', 'DRIFT ZERO ... OK', 'REP LOG ...... OK', 'LINK ........ GREEN']
+                   : ['LINK ........ OFF', 'TRACKER KEEPS RECORDING'];
+  $('bootLines').innerHTML = lines.map((l, i) => `<div style="animation-delay:${(up ? 0.35 : 0.1) + i * 0.12}s">${l}</div>`).join('');
+  el.style.display = 'flex';
+  void el.offsetWidth; el.classList.add('run');
+  bootSound(up);
+  if (navigator.vibrate) navigator.vibrate(up ? [30, 60, 30] : [80]);
+  FX.timer = setTimeout(() => { el.style.display = 'none'; el.className = 'boot'; }, up ? 1900 : 1500);
+}
+
+/* =====================================================================
  *  Messages from the tracker
  * ===================================================================== */
 // If the tracker's memory was wiped (reflashed with "erase flash", or a different tracker), its rep ids,
@@ -637,6 +692,8 @@ async function onLinkState(st) {
   const was = S.linkState;
   S.linkState = st;
   renderTop();
+  if (st === 'on' && was !== 'on') bootFx(true);
+  else if ((st === 'off' || st === 'reconnecting') && was === 'on') bootFx(false);
   $('connectCard').style.display = st === 'off' ? '' : 'none';
   if (st === 'on' && was !== 'on') {
     S.status = null;
@@ -648,7 +705,8 @@ async function onLinkState(st) {
 }
 
 async function connect(demo) {
-  if (S.link) S.link.disconnect();
+  audio();                                            // unlock sound while we're inside the tap
+  if (S.link) { FX.quiet = true; S.link.disconnect(); FX.quiet = false; }   // swapping links: no boot-down
   S.link = demo ? new DemoLink(handleMsg, onLinkState) : new BleLink(handleMsg, onLinkState);
   try { await S.link.connect(); }
   catch (e) {
@@ -1114,7 +1172,10 @@ function wire() {
   document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
   $('btnConnect').onclick = () => connect(false);
   $('btnDemo').onclick = () => connect(true);
-  $('btnDisconnect').onclick = () => { if (S.link) S.link.disconnect(); S.link = null; };
+  $('btnDisconnect').onclick = () => { audio(); if (S.link) S.link.disconnect(); S.link = null; };
+  $('boot').onclick = () => { clearTimeout(FX.timer); $('boot').style.display = 'none'; };
+  $('bootFxToggle').checked = fxOn();
+  $('bootFxToggle').onchange = async () => { S.settings.bootFx = $('bootFxToggle').checked; await saveSettings(); if (S.settings.bootFx) { audio(); bootSound(true); } };
   $('liftSel').onchange = async () => { S.settings.lift = $('liftSel').value; await saveSettings(); renderLiftSelects(); sendLift(); };
   $('loadIn').onchange = $('e1rmIn').onchange = async () => {
     const L = liftCfg(S.settings.lift);

@@ -140,3 +140,52 @@ input[type=range]{padding:0;background:none;border:0;clip-path:none;accent-color
 .manhead{font-family:var(--font);font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:6px 0 2px}
 .manrow{margin:4px 0}.manrow input,.manrow select{width:100%;padding:8px 4px;font-size:14px}
 .manx{padding:8px 0;font-size:13px}
+
+/* ---- boot up / boot down ---- */
+.boot{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:rgba(10,11,13,.97);overflow:hidden;cursor:pointer}
+.bootcore{text-align:center;font-family:var(--font);text-transform:uppercase;letter-spacing:.16em;width:min(80vw,360px)}
+.bootring{width:150px;height:150px;display:block;margin:0 auto 14px}
+.bootring circle{fill:none;stroke-width:3;transform-origin:100px 100px}
+.ring1{stroke:var(--muted);stroke-dasharray:60 14 20 14;opacity:.8}
+.ring2{stroke:var(--accent);stroke-dasharray:110 330;stroke-linecap:butt}
+.chev{fill:none;stroke:var(--accent);stroke-width:9;stroke-linejoin:miter;stroke-dasharray:180;stroke-dashoffset:180}
+.boottitle{font-size:22px;font-weight:700;color:var(--text);opacity:0}
+.bootsub{font-size:10px;color:var(--muted);margin-top:4px;opacity:0}
+.bootbar{height:4px;background:var(--card2);margin:14px 0 10px;clip-path:polygon(4px 0,100% 0,calc(100% - 4px) 100%,0 100%)}
+.bootbar i{display:block;height:100%;width:0;background:var(--accent)}
+.bootlines{font-size:11px;color:var(--muted);text-align:left;min-height:64px}
+.bootlines div{opacity:0}
+.bootscan{position:absolute;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);opacity:0;top:0}
+
+.boot.up.run .ring1{animation:spin 1.6s cubic-bezier(.2,.7,.2,1) both}
+.boot.up.run .ring2{animation:spinr 1.6s cubic-bezier(.2,.7,.2,1) both}
+.boot.up.run .chev{animation:draw .5s .45s ease-out forwards}
+.boot.up.run .boottitle{animation:flick .5s .7s steps(1) forwards}
+.boot.up.run .bootsub{animation:fadein .4s .85s forwards}
+.boot.up.run .bootbar i{animation:fill 1s .2s cubic-bezier(.3,.8,.3,1) forwards}
+.boot.up.run .bootlines div{animation:fadein .15s steps(1) forwards}
+.boot.up.run .bootscan{animation:scan 1.2s .1s ease-in-out}
+.boot.up.run{animation:bgout .35s 1.55s forwards}
+
+.boot.down.run .chev{stroke-dashoffset:0;stroke:var(--muted);animation:undraw .5s .2s ease-in forwards}
+.boot.down.run .ring1{animation:spinr 1.2s ease-in both}
+.boot.down.run .ring2{stroke:var(--muted);animation:shrink 1.1s ease-in forwards}
+.boot.down.run .boottitle{opacity:1;color:var(--muted);animation:flick .5s .05s steps(1) reverse}
+.boot.down.run .bootsub{opacity:1}
+.boot.down.run .bootbar i{width:100%;background:var(--muted);animation:drain .9s .1s ease-in forwards}
+.boot.down.run .bootlines div{animation:fadein .15s steps(1) forwards}
+.boot.down.run .bootcore{animation:crt .45s 1s ease-in forwards}
+
+@keyframes spin{from{transform:rotate(-200deg) scale(.6);opacity:0}to{transform:rotate(0) scale(1);opacity:.8}}
+@keyframes spinr{from{transform:rotate(240deg)}to{transform:rotate(0)}}
+@keyframes draw{to{stroke-dashoffset:0}}
+@keyframes undraw{to{stroke-dashoffset:180}}
+@keyframes flick{0%{opacity:1}20%{opacity:0}40%{opacity:1}55%{opacity:.2}70%,100%{opacity:1}}
+@keyframes fadein{to{opacity:1}}
+@keyframes fill{to{width:100%}}
+@keyframes drain{to{width:0}}
+@keyframes scan{0%{top:0;opacity:0}15%{opacity:.9}100%{top:100%;opacity:0}}
+@keyframes bgout{to{opacity:0}}
+@keyframes shrink{to{transform:scale(.2);opacity:0}}
+@keyframes crt{60%{transform:scale(1,.02);opacity:1}100%{transform:scale(0,.02);opacity:0}}
+@media (prefers-reduced-motion:reduce){.boot *{animation-duration:.01s!important;animation-delay:0s!important}}

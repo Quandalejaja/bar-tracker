@@ -188,4 +188,7 @@ input[type=range]{padding:0;background:none;border:0;clip-path:none;accent-color
 @keyframes bgout{to{opacity:0}}
 @keyframes shrink{to{transform:scale(.2);opacity:0}}
 @keyframes crt{60%{transform:scale(1,.02);opacity:1}100%{transform:scale(0,.02);opacity:0}}
-@media (prefers-reduced-motion:reduce){.boot *{animation-duration:.01s!important;animation-delay:0s!important}}
+@media (prefers-reduced-motion:reduce){
+  .boot .bootcore *,.boot .bootscan{animation-duration:.01s!important;animation-delay:0s!important}
+  .boot.up.run,.boot.down.run .bootcore{animation:none!important}
+}

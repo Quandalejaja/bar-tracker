@@ -520,7 +520,8 @@ class DemoLink {
  *  Boot up / boot down: mecha HUD animation + synthesized sound on connect / disconnect
  *  (Web Audio, no sound files). Tap the overlay to skip. Off switch in the Tracker tab.
  * ===================================================================== */
-const FX = { ctx: null, timer: null, quiet: false };
+const APP_VERSION = '3.11';
+const FX = { ctx: null, timer: null, quiet: false, userConnect: false };
 const fxOn = () => S.settings.bootFx !== false;
 function audio() {                                     // must first be created inside a tap (iOS rule)
   try {
@@ -552,8 +553,10 @@ function bootSound(up) {
     tone(t + 0.85, 0.35, 70, 35, 'sine', 0.18, 300);             // thump
   }
 }
-function bootFx(up) {
-  if (!fxOn() || FX.quiet || document.visibilityState !== 'visible') return;
+function bootFx(up, force) {
+  // after you tap Connect it always plays; automatic reconnects/drops only while the app is on screen
+  if (!force && (!fxOn() || FX.quiet || (document.hidden && !FX.userConnect))) return;
+  FX.userConnect = false;
   const el = $('boot'), s = S.status;
   clearTimeout(FX.timer);
   el.className = 'boot ' + (up ? 'up' : 'down');
@@ -706,6 +709,7 @@ async function onLinkState(st) {
 
 async function connect(demo) {
   audio();                                            // unlock sound while we're inside the tap
+  FX.userConnect = true;
   if (S.link) { FX.quiet = true; S.link.disconnect(); FX.quiet = false; }   // swapping links: no boot-down
   S.link = demo ? new DemoLink(handleMsg, onLinkState) : new BleLink(handleMsg, onLinkState);
   try { await S.link.connect(); }
@@ -1173,6 +1177,8 @@ function wire() {
   $('btnConnect').onclick = () => connect(false);
   $('btnDemo').onclick = () => connect(true);
   $('btnDisconnect').onclick = () => { audio(); if (S.link) S.link.disconnect(); S.link = null; };
+  $('btnFxTest').onclick = () => { audio(); bootFx(true, true); setTimeout(() => bootFx(false, true), 2300); };
+  $('appVer').textContent = APP_VERSION;
   $('boot').onclick = () => { clearTimeout(FX.timer); $('boot').style.display = 'none'; };
   $('bootFxToggle').checked = fxOn();
   $('bootFxToggle').onchange = async () => { S.settings.bootFx = $('bootFxToggle').checked; await saveSettings(); if (S.settings.bootFx) { audio(); bootSound(true); } };

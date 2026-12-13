@@ -136,3 +136,7 @@ input[type=range]{padding:0;background:none;border:0;clip-path:none;accent-color
 #impFile{font-size:12px;padding:6px;clip-path:none}
 .improw{align-items:flex-start;border-bottom:1px solid var(--line);padding:8px 0;text-transform:none;letter-spacing:0;color:var(--text);font-family:inherit}
 .improw input{margin-top:3px}
+.manhead,.manrow{display:grid;grid-template-columns:1.6fr 1.1fr .8fr 1.6fr 1fr 34px;gap:4px;align-items:center}
+.manhead{font-family:var(--font);font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:6px 0 2px}
+.manrow{margin:4px 0}.manrow input,.manrow select{width:100%;padding:8px 4px;font-size:14px}
+.manx{padding:8px 0;font-size:13px}

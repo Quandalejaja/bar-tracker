@@ -349,10 +349,57 @@ async function applyImport() {
   toast(done.length ? `Calibrated from your log: ${done.join(', ')}` : 'Nothing applied', 4000);
 }
 
-function templateCsv() {
-  const csv = 'date,lift,weight,unit,reps,rpe,rir,velocity_mps\n2026-12-01,squat,140,kg,5,8,,\n2026-12-01,squat,150,kg,3,9,,\n2026-12-03,bench,100,kg,8,,2,\n2026-12-05,deadlift,405,lb,1,9.5,,0.21\n';
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'training_log_template.csv'; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+// Save a text file: phone share sheet first (iPhone/Bluefy can't download blobs), then a normal download
+async function saveText(name, text, type = 'text/csv') {
+  const file = new File([text], name, { type });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return true; }
+  } catch (e) { if (e.name === 'AbortError') return true; }   // user closed the share sheet
+  try {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    return true;
+  } catch (e) { return false; }
+}
+
+const TEMPLATE_CSV = 'date,lift,weight,unit,reps,rpe,rir,velocity_mps\n2026-12-01,squat,140,kg,5,8,,\n2026-12-01,squat,150,kg,3,9,,\n2026-12-03,bench,100,kg,8,,2,\n2026-12-05,deadlift,405,lb,1,9.5,,0.21\n';
+async function templateCsv() {
+  if (!(await saveText('training_log_template.csv', TEMPLATE_CSV))) {
+    $('impPasteBox').open = true; $('impPaste').value = TEMPLATE_CSV;   // last resort: show it to copy
+    toast('Template shown in the paste box - copy it into a sheet', 4000);
+  }
+}
+
+/* ---- enter sets by hand (saved on this phone until cleared) ---- */
+const RPES = [5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10];
+function newManualRow(prev) {
+  return { lift: prev ? prev.lift : S.settings.lift, w: prev ? prev.w : '', reps: prev ? prev.reps : '', rpe: prev ? prev.rpe : '8', v: '', u: unit() };
+}
+function renderManual() {
+  const rows = S.manualLog || [];
+  const liftOpts = (sel) => S.settings.lifts.map((l) => `<option ${l.name === sel ? 'selected' : ''}>${l.name}</option>`).join('');
+  const rpeOpts = (sel) => RPES.map((r) => `<option value="${r}" ${String(r) === String(sel) ? 'selected' : ''}>${r}</option>`).join('');
+  $('manRows').innerHTML = rows.map((r, i) => `<div class="manrow" data-i="${i}">
+      <select data-f="lift">${liftOpts(r.lift)}</select>
+      <input data-f="w" type="number" inputmode="decimal" placeholder="${r.u}" value="${r.w}">
+      <input data-f="reps" type="number" inputmode="numeric" placeholder="reps" value="${r.reps}">
+      <select data-f="rpe">${rpeOpts(r.rpe)}</select>
+      <input data-f="v" type="number" inputmode="decimal" step="0.01" placeholder="m/s" value="${r.v}">
+      <button class="ghost manx" data-a="rm" aria-label="Remove set">✕</button></div>`).join('')
+    || '<p class="muted small">No sets yet. Tap Add set.</p>';
+  $('manCount').textContent = rows.length ? `${rows.length} set${rows.length > 1 ? 's' : ''}` : '';
+  $('manRows').querySelectorAll('.manrow').forEach((el) => {
+    const r = rows[+el.dataset.i];
+    el.querySelectorAll('[data-f]').forEach((inp) => (inp.onchange = () => { r[inp.dataset.f] = inp.value; saveManual(); }));
+    el.querySelector('[data-a=rm]').onclick = () => { rows.splice(+el.dataset.i, 1); saveManual(); renderManual(); };
+  });
+}
+const saveManual = () => DB.put('kv', { k: 'manuallog', v: S.manualLog || [] });
+function manualToRows() {
+  return (S.manualLog || []).map((r) => ({ lift: r.lift, w: parseFloat(r.w), u: r.u || unit(), reps: parseInt(r.reps, 10),
+    rpe: parseFloat(r.rpe), v: parseFloat(r.v) > 0.02 ? parseFloat(r.v) : NaN, t: null }))
+    .filter((r) => r.w > 0 && r.reps >= 1 && r.reps <= 20 && r.rpe >= 5 && r.rpe <= 10);
 }
 
 /* =====================================================================
@@ -1049,10 +1096,7 @@ function exportCsv() {
       repRpe(r), r.actualRpe != null ? r.actualRpe : '', Math.round(((b - r.mcv) / b) * 100)].join(',');
   });
   const csv = cols.join(',') + '\n' + rows.join('\n') + '\n';
-  const file = new File([csv], 'bar_tracker.csv', { type: 'text/csv' });
-  if (navigator.canShare && navigator.canShare({ files: [file] })) { navigator.share({ files: [file] }).catch(() => {}); return; }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = 'bar_tracker.csv'; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  saveText('bar_tracker.csv', csv).then((ok) => { if (!ok) toast('Could not save the file on this browser', 4000); });
 }
 
 /* =====================================================================
@@ -1062,7 +1106,7 @@ function showView(v) {
   document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + v));
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   if (v === 'history') renderHistory();
-  if (v === 'lifts') renderLifts();
+  if (v === 'lifts') { renderLifts(); renderManual(); }
   if (v === 'device') renderDevice();
 }
 
@@ -1123,6 +1167,19 @@ function wire() {
   $('impUnit').onchange = () => { if (IMP.rows) importRows(IMP.rows); };
   $('btnImpApply').onclick = applyImport;
   $('btnImpTemplate').onclick = templateCsv;
+  $('btnManAdd').onclick = () => {
+    S.manualLog = S.manualLog || [];
+    S.manualLog.push(newManualRow(S.manualLog.at(-1)));
+    saveManual(); renderManual();
+    const last = $('manRows').querySelector('.manrow:last-child input[data-f=w]'); if (last) last.focus();
+  };
+  $('btnManUse').onclick = () => {
+    const rows = manualToRows();
+    if (!rows.length) { toast('Fill in weight, reps and RPE for at least one set', 3500); return; }
+    importRows(rows);
+    $('impResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  $('btnManClear').onclick = () => { if (!(S.manualLog || []).length || confirm('Clear all hand-entered sets?')) { S.manualLog = []; saveManual(); renderManual(); } };
   $('btnClearIgn').onclick = async () => { S.ignLog = []; await DB.put('kv', { k: 'ignlog', v: [] }); renderIgnored(); };
   $('btnWipeApp').onclick = async () => {
     if (!confirm('Delete every workout stored on this phone? (The tracker\'s own log is not touched.)')) return;
@@ -1174,6 +1231,7 @@ async function init() {
   for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
   for (const r of await DB.all('reps')) S.reps.set(r.key, r);
   const ig = await DB.get('kv', 'ignlog'); S.ignLog = (ig && ig.v) || [];
+  const ml = await DB.get('kv', 'manuallog'); S.manualLog = (ml && ml.v) || [];
   wire(); renderLiftSelects(); renderTop(); renderTiles();
   if (!navigator.bluetooth) $('btHelp').innerHTML = /iPhone|iPad/.test(navigator.userAgent)
     ? 'iPhone: Safari can\'t use Bluetooth from a web page. Open this page in the free <b>Bluefy</b> browser.'

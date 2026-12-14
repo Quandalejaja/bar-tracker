@@ -85,7 +85,7 @@ const S = {
   openSets: new Set(),      // history sets the user has expanded (kept open across re-renders)
   lastIgn: '',
 };
-const liftCfg = (name) => S.settings.lifts.find((l) => l.name === name) || { name, ...DEFAULT_LIFTS[0], name };
+const liftCfg = (name) => S.settings.lifts.find((l) => l.name === name) || { ...liftDefaults(name), name };
 const saveSettings = () => DB.put('kv', { k: 'settings', v: S.settings });
 const effLift = (r) => r.liftEdit || r.lift;
 
@@ -112,39 +112,89 @@ function applyUnitUi() {
 const effLoad = (r) => (r.loadEdit != null ? r.loadEdit : r.load);
 
 /* =====================================================================
- *  RPE model -- identical to firmware rpe.h
- *    RIR = (v - MVT) / d,  RPE = 10 - RIR  (5..10, nearest 0.5)
+ *  RPE model -- identical to firmware rpe.h (v3: estRpeSet)
+ *    RIR = (v - MVT) / d,  RPE = 10 - RIR  (5..10, nearest 0.5), averaged with rep counting
  * ===================================================================== */
 function perRepLoss(p) {
   if (p.cal || !(p.k > 0)) return p.d;
   return 2.78 * p.k;                                   // Brzycki: 2.78 %1RM per rep x m/s per %1RM
 }
 // vRef = fastest of the last 3 earlier reps in the set, gaps = how many reps ago (blends in this set's own slowdown)
-function estRpe(v, liftName, vRef = 0, gaps = 0) {
-  const p = liftCfg(liftName);
-  let d = perRepLoss(p);
-  if (!(d > 0.005)) d = 0.035;
+const baseLoss = (p) => { const d = perRepLoss(p); return d > 0.005 ? d : 0.035; };
+function rpeFromSpeed(v, p, vRef = 0, gaps = 0) {      // unrounded, like rpe.h rpeFromSpeed()
+  let d = baseLoss(p);
   if (gaps >= 2 && vRef > v) {
     const dObs = Math.min(0.15, Math.max(0.01, (vRef - v) / gaps));
     const prior = p.cal ? 8 : 4;                       // the prior counts as this many reps
     d = (prior * d + gaps * dObs) / (prior + gaps);
   }
-  let rpe = 10 - (v - p.mvt) / d;
+  return 10 - (v - p.mvt) / d;
+}
+function finishRpe(rpe) {
   if (!(rpe >= 5)) rpe = 5;
   if (rpe > 10) rpe = 10;
   return Math.round(rpe * 2) / 2;
 }
+
+// v3 -- rpe.h estRpeSet(): rep counting from the set's fastest rep + earlier sets of this session at
+// >= 90 % of this load (a set whose 1RM estimate disagrees by > 12 % is ignored), averaged with the above.
+const RIR_PER_PCT = 0.0278;
+function pctOfMax(v, p) { const q = 1 - (v - p.mvt) * RIR_PER_PCT / baseLoss(p); return Math.min(1.05, Math.max(0.3, q)); }
+function estRpeSet(v, liftName, vRef, gaps, n, vBest, load, prev) {
+  const p = liftCfg(liftName), speed = rpeFromSpeed(v, p, vRef, gaps);
+  if (!(vBest > 0) || n < 1) return finishRpe(speed);
+  let q = pctOfMax(vBest, p);
+  if (load > 0) {
+    const ec = load / q; let sw = 1, se = ec;
+    for (const s of prev) {
+      if (!(s.best > 0) || !(s.load >= 0.9 * load)) continue;
+      const e = s.load / pctOfMax(s.best, p);
+      if (Math.abs(e / ec - 1) > 0.12) continue;       // mislabelled warm-up / bad set
+      const w = (s.load / load) ** 8; sw += w; se += w * e;
+    }
+    q = load / (se / sw);
+  }
+  const rir = (1 - q) / RIR_PER_PCT + 1 - n;
+  return finishRpe(0.5 * (speed + (10 - rir)));
+}
+
+// This session's sets, oldest first: { boot, set, lift, load, best }. Rebuilt once per render pass.
+let SESC = null;
+function sessionSets(r) {
+  if (!SESC) { SESC = new Map(); queueMicrotask(() => { SESC = null; }); }
+  const sk = (r.demo ? 'demo-' : '') + r.ses;
+  if (!SESC.has(sk)) {
+    const sets = new Map();
+    for (const x of S.reps.values()) {
+      if (x.ses !== r.ses || !!x.demo !== !!r.demo) continue;
+      const k = x.boot + '-' + x.set;
+      if (!sets.has(k)) sets.set(k, []);
+      sets.get(k).push(x);
+    }
+    SESC.set(sk, [...sets.values()].map((reps) => {
+      reps.sort((a, b) => a.id - b.id);
+      return { boot: reps[0].boot, set: reps[0].set, first: reps[0].id, lift: effLift(reps[0]), load: effLoad(reps[0]), best: Math.max(...reps.map((x) => x.mcv)) };
+    }).sort((a, b) => a.first - b.first));
+  }
+  return SESC.get(sk);
+}
+const SES_MAX = 32;                                    // the tracker remembers this many sets per session
 function repRpe(r) {                                  // same inputs the tracker uses (rpe.h / onRep)
   const set = setReps(r.boot, r.set, r.demo), i = set.findIndex((x) => x.key === r.key);
   let vRef = 0, gaps = 0;
   for (let g = 1; g <= 3 && i - g >= 0; g++) if (set[i - g].mcv > vRef) { vRef = set[i - g].mcv; gaps = g; }
-  return estRpe(r.mcv, effLift(r), vRef, gaps);
+  const lift = effLift(r), all = sessionSets(r);
+  const cur = all.findIndex((s) => s.boot === r.boot && s.set === r.set);
+  const prev = all.slice(Math.max(0, cur - (SES_MAX - 1)), Math.max(0, cur)).filter((s) => s.lift === lift);
+  const vBest = Math.max(...set.slice(0, i + 1).map((x) => x.mcv));
+  return estRpeSet(r.mcv, lift, vRef, gaps, i + 1, vBest, effLoad(r) || 0, prev);
 }
 
 // Fit MVT and d from reps where you logged an actual RPE:  v = MVT + d * RIR  (least squares)
-function calibrate(liftName) {
+function calibrate(liftName, src = 'tracker') {
   const pts = [...S.reps.values()]
-    .filter((r) => effLift(r) === liftName && r.actualRpe != null)
+    .filter((r) => effLift(r) === liftName && r.actualRpe != null && !r.demo)
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.id - a.id).slice(0, 30)     // newest 30: you change as you get stronger
     .map((r) => ({ x: 10 - r.actualRpe, y: r.mcv }));
   const distinct = new Set(pts.map((p) => p.x)).size;
   if (pts.length < 3 || distinct < 2) return { ok: false, n: pts.length };
@@ -152,9 +202,9 @@ function calibrate(liftName) {
   let sxy = 0, sxx = 0;
   for (const p of pts) { sxy += (p.x - mx) * (p.y - my); sxx += (p.x - mx) ** 2; }
   const d = sxy / sxx, mvt = my - d * mx;
-  if (!(d > 0.005) || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
+  if (!(d > 0.005) || d > 0.2 || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
   const L = liftCfg(liftName);
-  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true; L.calSrc = 'tracker';
+  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true; L.calSrc = src; L.calAt = Date.now();
   return { ok: true, n, d: L.d, mvt: L.mvt };
 }
 
@@ -360,7 +410,7 @@ async function saveText(name, text, type = 'text/csv') {
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     return true;
-  } catch (e) { return false; }
+  } catch { return false; }
 }
 
 const TEMPLATE_CSV = 'date,lift,weight,unit,reps,rpe,rir,velocity_mps\n2026-12-01,squat,140,kg,5,8,,\n2026-12-01,squat,150,kg,3,9,,\n2026-12-03,bench,100,kg,8,,2,\n2026-12-05,deadlift,405,lb,1,9.5,,0.21\n';
@@ -422,7 +472,7 @@ class BleLink {
     const svc = await server.getPrimaryService(SVC);
     this.rx = await svc.getCharacteristic(RX);
     this.tx = await svc.getCharacteristic(TX);
-    try { this.ota = await svc.getCharacteristic(OTA); } catch (e) { this.ota = null; }   // older firmware: no updates
+    try { this.ota = await svc.getCharacteristic(OTA); } catch { this.ota = null; }   // older firmware: no updates
     this.buf = '';
     this.tx.addEventListener('characteristicvaluechanged', (e) => this.onData(e.target.value));
     await this.tx.startNotifications();
@@ -434,7 +484,7 @@ class BleLink {
     while ((i = this.buf.indexOf('\n')) >= 0) {
       const line = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1);
       if (!line.trim()) continue;
-      try { this.onLine(JSON.parse(line)); } catch (e) { console.warn('bad line', line.slice(0, 80)); }
+      try { this.onLine(JSON.parse(line)); } catch { console.warn('bad line', line.slice(0, 80)); }
     }
   }
   async onDrop() {
@@ -443,7 +493,7 @@ class BleLink {
     for (let attempt = 0; this.want; attempt++) {          // auto-reconnect while the page is open
       await sleep(Math.min(1000 + attempt * 1000, 5000));
       if (!this.want) break;
-      try { await this.open(); return; } catch (e) { /* tracker off / out of range: keep trying */ }
+      try { await this.open(); return; } catch { /* tracker off / out of range: keep trying */ }
     }
   }
   send(obj) {                                              // GATT writes must not overlap: chain them
@@ -520,14 +570,14 @@ class DemoLink {
  *  Boot up / boot down: mecha HUD animation + synthesized sound on connect / disconnect
  *  (Web Audio, no sound files). Tap the overlay to skip. Off switch in the Tracker tab.
  * ===================================================================== */
-const APP_VERSION = '3.11';
+const APP_VERSION = '3.16';
 const FX = { ctx: null, timer: null, quiet: false, userConnect: false };
 const fxOn = () => S.settings.bootFx !== false;
 function audio() {                                     // must first be created inside a tap (iOS rule)
   try {
     if (!FX.ctx) FX.ctx = new (window.AudioContext || window.webkitAudioContext)();
     if (FX.ctx.state === 'suspended') FX.ctx.resume();
-  } catch (e) { FX.ctx = null; }
+  } catch { FX.ctx = null; }
   return FX.ctx;
 }
 function tone(t0, dur, f0, f1, type = 'sawtooth', vol = 0.12, cutoff = 2400) {
@@ -553,11 +603,27 @@ function bootSound(up) {
     tone(t + 0.85, 0.35, 70, 35, 'sine', 0.18, 300);             // thump
   }
 }
+// iPhone (Bluefy): the Bluetooth device sheet is still sliding away when the link comes up, and it
+// covers the page. Wait until the page has focus again plus a beat for the sheet to clear (max 3 s).
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function whenPickerGone(fn) {
+  const t0 = Date.now(), minWait = IS_IOS ? 900 : 0;
+  let focusAt = document.hasFocus() && !document.hidden ? t0 : 0;
+  const tick = () => {
+    const now = Date.now(), clear = document.hasFocus() && !document.hidden;
+    if (clear && !focusAt) focusAt = now;
+    if (!clear) focusAt = 0;
+    if ((focusAt && now - t0 >= minWait && now - focusAt >= (IS_IOS ? 350 : 0)) || now - t0 > 3000) fn();
+    else setTimeout(tick, 80);
+  };
+  tick();
+}
+
 function bootFx(up, force) {
   // after you tap Connect it always plays; automatic reconnects/drops only while the app is on screen
   if (!force && (!fxOn() || FX.quiet || (document.hidden && !FX.userConnect))) return;
   FX.userConnect = false;
-  const el = $('boot'), s = S.status;
+  const el = $('boot');
   clearTimeout(FX.timer);
   el.className = 'boot ' + (up ? 'up' : 'down');
   $('bootTitle').textContent = up ? 'SYSTEM ONLINE' : 'LINK TERMINATED';
@@ -621,6 +687,7 @@ async function handleMsg(m) {
       if (m.id > S.maxSeen + 1 && S.maxSeen > 0 && !S.syncing && !m.demo) requestSync();   // missed one: catch up
       S.maxSeen = Math.max(S.maxSeen, m.id);
       if (isNew && !S.syncing) { S.currentSet = { boot: m.boot, set: m.set, demo: !!m.demo }; renderCurSet(); renderTiles(m); }
+      uxOnRep(m, isNew);
       if (isView('history') && !S.syncing) renderHistory();
       break;
     }
@@ -639,7 +706,7 @@ async function handleMsg(m) {
       clearTimeout(S.ignT); S.ignT = setTimeout(() => ($('ignNote').textContent = ''), 6000);
       break;
     case 'sync':
-      S.syncing = true; renderTop();
+      S.syncing = true; S.syncFrom = m.after || 0; renderTop();
       break;
     case 'ota':
       otaMsg(m);
@@ -652,7 +719,7 @@ async function handleMsg(m) {
         S.link.send({ c: 'ack', id: S.settings.cursor });
       } else S.link.send({ c: 'ack', id: m.last });
       S.maxSeen = Math.max(S.maxSeen, m.last);
-      if (m.n) toast(`Synced ${m.n} rep${m.n > 1 ? 's' : ''} from the tracker`);
+      if (m.n && !(real() && offerSyncedRatings(S.syncFrom || 0))) toast(`Synced ${m.n} rep${m.n > 1 ? 's' : ''} from the tracker`);
       renderTop(); renderHistory(); renderCurSet();
       break;
   }
@@ -695,9 +762,10 @@ async function onLinkState(st) {
   const was = S.linkState;
   S.linkState = st;
   renderTop();
-  if (st === 'on' && was !== 'on') bootFx(true);
+  if (st === 'on' && was !== 'on') whenPickerGone(() => { if (S.linkState === 'on') bootFx(true); });
   else if ((st === 'off' || st === 'reconnecting') && was === 'on') bootFx(false);
   $('connectCard').style.display = st === 'off' ? '' : 'none';
+  uxLinkState();
   if (st === 'on' && was !== 'on') {
     S.status = null;
     if (!(S.link instanceof DemoLink)) await dropDemoData();
@@ -806,7 +874,10 @@ function renderHistory() {
       const keys = reps.map((r) => r.key).join(',');
       html += `<div class="setcard"><div class="sethead" data-keys="${keys}">
         <span><b>${effLift(reps[0])}</b> · ${wt(effLoad(reps[0]))} × ${reps.length}</span>
-        <span class="muted mono">best ${fmt(best)} · VL ${vl}% · RPE ${fmt(rpe, 1)}</span></div>
+        <span class="muted mono">best ${fmt(best)} · VL ${vl}% · RPE ${fmt(rpe, 1)}</span>
+        ${(() => { const y = reps.find((r) => r.actualRpe != null);
+          return y ? `<button class="ratebtn done" data-rate="${reps[0].boot}|${reps[0].set}|${reps[0].demo ? 1 : 0}">You: RPE ${y.actualRpe} ✎</button>`
+                   : `<button class="ratebtn${isHardSet(reps) ? '' : ' quiet'}" data-rate="${reps[0].boot}|${reps[0].set}|${reps[0].demo ? 1 : 0}">Rate this set</button>`; })()}</div>
         <div class="mini">${reps.map((r) => `<div style="height:${(r.mcv / best) * 100}%"></div>`).join('')}</div>
         <div class="replist" style="${S.openSets.has(reps[0].key) ? '' : 'display:none'}">${reps.map((r) => repRow(r, best)).join('')}</div></div>`;
     });
@@ -815,6 +886,10 @@ function renderHistory() {
   $('historyList').querySelectorAll('.setcard').forEach((card) => {
     const keys = card.querySelector('.sethead').dataset.keys.split(',');
     const listEl = card.querySelector('.replist');
+    card.querySelector('.ratebtn').onclick = (e) => {
+      e.stopPropagation(); const [bt, st, dm] = e.currentTarget.dataset.rate.split('|');
+      rateSet({ boot: +bt, set: +st, demo: dm === '1' });
+    };
     card.querySelector('.sethead').onclick = card.querySelector('.mini').onclick = () => {
       const open = listEl.style.display === 'none';
       listEl.style.display = open ? '' : 'none';
@@ -835,17 +910,23 @@ function renderLiftSelects() {
 
 function renderLifts() {
   $('liftList').innerHTML = S.settings.lifts.map((L, i) => {
-    const logged = [...S.reps.values()].filter((r) => effLift(r) === L.name && r.actualRpe != null).length;
+    const logged = [...S.reps.values()].filter((r) => effLift(r) === L.name && r.actualRpe != null && !r.demo).length;
     return `<div class="liftrow" data-i="${i}">
-      <div><b>${L.name}</b>${L.cal ? `<span class="badge">${{ log: 'from log', logvel: 'from log + speed' }[L.calSrc] || 'calibrated'}</span>` : ''} <span class="muted small">${logged} rep${logged === 1 ? '' : 's'} with actual RPE</span></div>
+      <div class="lifthead"><b>${esc(L.name)}</b>${L.cal ? '<span class="badge">calibrated</span>' : '<span class="badge off">not calibrated</span>'}</div>
+      <div class="muted small">${calLabel(L)} · ${logged} rated set${logged === 1 ? '' : 's'}</div>
       <div class="row">
-        <label>MVT m/s<input data-f="mvt" type="number" step="0.01" value="${L.mvt}"></label>
-        <label>d m/s/rep<input data-f="d" type="number" step="0.005" value="${L.d}"></label>
-        <label>k m/s/%<input data-f="k" type="number" step="0.001" value="${L.k}"></label>
-        <label>e1RM ${unit()}<input data-f="e1rm" class="wt" type="number" step="${unit() === 'lb' ? 5 : 2.5}" value="${wtIn(L.e1rm)}"></label>
+        <label class="grow">Max (e1RM) ${unit()}<input data-f="e1rm" class="wt" type="number" inputmode="decimal" step="${unit() === 'lb' ? 5 : 2.5}" value="${wtIn(L.e1rm)}" placeholder="—"></label>
+        ${['squat', 'bench', 'deadlift'].includes(L.name) ? '<button class="primary" data-a="guided">Calibrate</button>' : ''}
       </div>
-      <div class="row gap"><button class="ghost grow" data-a="cal">Calibrate from my RPEs</button>
-        <button class="ghost" data-a="reset">Reset</button>${DEFAULT_LIFTS.some((d) => d.name === L.name) ? '' : '<button class="danger" data-a="rm">Remove</button>'}</div></div>`;
+      <details class="adv"><summary>Advanced</summary>
+        <div class="row">
+          <label>MVT m/s<input data-f="mvt" type="number" step="0.01" value="${L.mvt}"></label>
+          <label>d m/s/rep<input data-f="d" type="number" step="0.005" value="${L.d}"></label>
+          <label>k m/s/%<input data-f="k" type="number" step="0.001" value="${L.k}"></label>
+        </div>
+        <div class="row gap"><button class="ghost grow" data-a="cal">Recalibrate from my ratings</button>
+          <button class="ghost" data-a="reset">Reset</button>${DEFAULT_LIFTS.some((d) => d.name === L.name) ? '' : '<button class="danger" data-a="rm">Remove</button>'}</div>
+      </details></div>`;
   }).join('');
   $('liftList').querySelectorAll('.liftrow').forEach((row) => {
     const L = S.settings.lifts[+row.dataset.i];
@@ -853,16 +934,18 @@ function renderLifts() {
       const v = parseFloat(inp.value);
       L[inp.dataset.f] = inp.dataset.f === 'e1rm' ? wtFromInput(inp.value) : isNaN(v) ? 0 : v;
       if (inp.dataset.f !== 'e1rm') { L.cal = false; L.calSrc = undefined; }
-      await saveSettings(); sendLift(); renderLifts();
+      await saveSettings(); sendLift(); renderLifts(); renderLiftSelects();
     }));
     row.querySelectorAll('button').forEach((b) => (b.onclick = async () => {
+      if (b.dataset.a === 'guided') { openCal(L.name); UX.cal.phase = L.e1rm > 0 ? 'intro' : 'max'; renderCal(); return; }
       if (b.dataset.a === 'cal') {
-        const res = calibrate(L.name);
-        if (res.ok) toast(`${L.name}: MVT ${res.mvt} m/s, d ${res.d} m/s per rep (from ${res.n} reps)`, 4500);
-        else toast(res.bad ? 'Those RPEs don\'t fit a clear trend yet — log a wider range (e.g. RPE 6 to 10).' : `Need at least 3 reps with actual RPE at 2+ different RPEs (have ${res.n}).`, 4500);
+        const res = calibrate(L.name, 'auto');
+        if (res.ok) toast(`${L.name}: MVT ${res.mvt} m/s, d ${res.d} m/s per rep (from ${res.n} sets)`, 4500);
+        else toast(res.bad ? 'Those ratings don\'t show a clear trend yet. Rate a wider range (e.g. RPE 6 to 10).' : `Need at least 3 rated sets at 2+ different RPEs (have ${res.n}).`, 4500);
       } else if (b.dataset.a === 'reset') {
+        if (!confirm(`Reset ${L.name} to the starting values? Its calibration is removed.`)) return;
         const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
-        Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false, calSrc: undefined });
+        Object.assign(L, { mvt: d.mvt, d: d.d, k: d.k, cal: false, calSrc: undefined, calAt: undefined });
       } else if (b.dataset.a === 'rm') {
         S.settings.lifts.splice(+row.dataset.i, 1);
         if (S.settings.lift === L.name) S.settings.lift = 'squat';
@@ -1059,7 +1142,7 @@ async function checkFirmware() {
   try {
     const r = await fetch('firmware/version.json', { cache: 'no-store' });
     if (r.ok) FW.latest = await r.json();
-  } catch (e) { /* offline or no release published */ }
+  } catch { /* offline or no release published */ }
   if (isView('device')) renderFirmware();
 }
 function renderFirmware() {
@@ -1100,7 +1183,7 @@ async function runFirmwareUpdate(buf, ver) {
   const size = buf.byteLength, CH = 176;               // 176 data + 4 offset bytes: fits every phone's packet size
   const r = FW.run = { label: 'Syncing reps first...', pct: 0, acked: 0, next: 0, lastAck: Date.now() };
   let lock = null;
-  try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) { /* not supported */ }
+  try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch { /* not supported */ }
   const stop = new Promise((_, rej) => { r.rejectAll = rej; });
   stop.catch(() => {});
   try {
@@ -1172,7 +1255,21 @@ function showView(v) {
   if (v === 'device') renderDevice();
 }
 
+// Every tap shows: .pressed is kept on for at least 140 ms (a quick tap is over before :active paints),
+// plus a tiny vibration on Android. iOS needs a touch listener before :active works at all.
+function pressFeedback() {
+  document.addEventListener('touchstart', () => {}, { passive: true });
+  document.addEventListener('pointerdown', (e) => {
+    const b = e.target.closest('button, .filebtn'); if (!b || b.disabled) return;
+    b.classList.add('pressed');
+    const t0 = Date.now(), up = () => setTimeout(() => b.classList.remove('pressed'), Math.max(0, 140 - (Date.now() - t0)));
+    window.addEventListener('pointerup', up, { once: true }); window.addEventListener('pointercancel', up, { once: true });
+    if (navigator.vibrate && navigator.userActivation && navigator.userActivation.hasBeenActive) try { navigator.vibrate(8); } catch { /* not allowed */ }
+  }, { passive: true });
+}
+
 function wire() {
+  pressFeedback();
   document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
   $('btnConnect').onclick = () => connect(false);
   $('btnDemo').onclick = () => connect(true);
@@ -1252,6 +1349,22 @@ function wire() {
     if (!confirm('Delete every workout stored on this phone? (The tracker\'s own log is not touched.)')) return;
     await DB.clear('reps'); S.reps.clear(); S.settings.cursor = 0; await saveSettings(); renderHistory(); renderDevice(); renderCurSet();
   };
+  $('btnSetup').onclick = startWizard;
+  $('wizBack').onclick = () => wizAction('back');
+  $('wizClose').onclick = () => { if (confirm('Leave setup? You can restart it from the Tracker tab.')) finishWizard(); };
+  $('calClose').onclick = () => { closeSheet('cal'); UX.cal = null; renderLifts(); };
+  $('btnCalGuided').onclick = () => openCal();
+  $('rateSkip').onclick = () => { closeSheet('rate'); UX.rateSet = null; nextRate(false); };
+  $('rateSkipAll').onclick = () => { closeSheet('rate'); UX.rateSet = null; UX.rateQueue = []; nextRate(false); };
+  $('rateMinus').onclick = () => stepRateLoad(-1); $('ratePlus').onclick = () => stepRateLoad(1);
+  $('askRpeToggle').onchange = async () => { S.settings.askRpe = $('askRpeToggle').checked; await saveSettings(); };
+  $('btnBackup').onclick = backupNow;
+  $('restoreFile').onchange = async () => { const f = $('restoreFile').files[0]; $('restoreFile').value = ''; if (f) await restoreFrom(f); };
+  $('loadMinus').onclick = $('loadPlus').onclick = async (e) => {
+    const step = unit() === 'lb' ? 5 : 2.5, x = parseFloat($('loadIn').value) || 0;
+    $('loadIn').value = num1(Math.max(0, x + (e.currentTarget.id === 'loadPlus' ? step : -step)));
+    $('loadIn').onchange();
+  };
   $('btnAddLift').onclick = async () => {
     const name = $('newLiftName').value.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').slice(0, 22);
     if (!name || S.settings.lifts.some((l) => l.name === name)) return;
@@ -1291,6 +1404,355 @@ function wire() {
   window.addEventListener('resize', () => { if (!$('player').classList.contains('hidden')) drawPlayer(); });
 }
 
+/* =====================================================================
+ *  Easy mode (app 3.14): first-run setup, guided calibration, "rate that set", backup.
+ *  Everything here sits on top of the model above: it only fills in e1RM, load and actual RPEs,
+ *  then calls calibrate(). Nothing in the tracker firmware changes.
+ * ===================================================================== */
+const RATE_AFTER_MS = 12000;                     // no rep for this long = the set is over -> ask
+const UX = { rateTimer: null, rateSet: null, cal: null, wizStep: 0 };
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const liftTitle = (n) => n.charAt(0).toUpperCase() + n.slice(1);
+function wtRound(kg) {                            // to the nearest loadable step: 2.5 kg / 5 lb
+  const u = unit(), step = u === 'lb' ? 5 : 2.5;
+  return toKg(Math.round(kgTo(kg, u) / step) * step, u);
+}
+const RPE_HINT = { 10: 'max', 9.5: 'maybe 1', 9: '1 left', 8.5: '1–2 left', 8: '2 left', 7.5: '2–3 left', 7: '3 left', 6.5: '3–4 left', 6: '4+ left' };
+let chipBusy = false;
+function pickChip(b, fn) {                         // light the chosen RPE, then act (a double tap counts once)
+  if (chipBusy) return; chipBusy = true;
+  b.parentElement.querySelectorAll('.chip').forEach((x) => x.classList.toggle('picked', x === b));
+  setTimeout(async () => { try { await fn(); } finally { chipBusy = false; } }, 180);
+}
+function rpeChips(cls) {
+  return `<div class="chips ${cls}">${[10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6].map((v) =>
+    `<button class="chip" data-rpe="${v}"><b>${v}</b><small>${RPE_HINT[v]}</small></button>`).join('')}</div>`;
+}
+function calLabel(L) {
+  if (!L.cal) return 'Not calibrated yet';
+  const src = { guided: 'guided workout', auto: 'your set ratings', tracker: 'your set ratings', log: 'training log', logvel: 'training log' }[L.calSrc] || 'your data';
+  return `Calibrated from ${src}${L.calAt ? ' · ' + new Date(L.calAt).toLocaleDateString([], { month: 'short', day: 'numeric' }) : ''}`;
+}
+
+/* ---------------- sheets ---------------- */
+function openSheet(id) { $(id).classList.remove('hidden'); }
+function closeSheet(id) { $(id).classList.add('hidden'); }
+
+/* ---------------- first-run setup ---------------- */
+const WIZ = ['welcome', 'units', 'maxes', 'mount', 'connect', 'calibrate', 'done'];
+function startWizard() { UX.wizStep = 0; openSheet('wiz'); renderWizard(); }
+async function finishWizard() {
+  S.settings.onboarded = true; await saveSettings();
+  closeSheet('wiz'); showView('live');
+}
+function renderWizard() {
+  const step = WIZ[UX.wizStep], el = $('wizBody');
+  $('wizDots').innerHTML = WIZ.map((_, i) => `<i class="${i === UX.wizStep ? 'on' : i < UX.wizStep ? 'done' : ''}"></i>`).join('');
+  $('wizBack').style.visibility = UX.wizStep > 0 && step !== 'done' ? '' : 'hidden';
+  const next = (label = 'Next', cls = 'primary') => `<button class="${cls} big wide" data-w="next">${label}</button>`;
+  const connected = S.linkState === 'on';
+  if (step === 'welcome') el.innerHTML = `
+    <h2>Bar Tracker</h2>
+    <p class="lead">Measures how fast the bar moves on every rep and turns it into an RPE, so you know how hard each set really was.</p>
+    <p class="muted">Setup takes about 2 minutes.</p>${next("Let's go")}`;
+  else if (step === 'units') el.innerHTML = `
+    <h2>Weights in…</h2>
+    <div class="bigchoice">${['kg', 'lb'].map((u) => `<button data-unit2="${u}" class="${unit() === u ? 'sel' : ''}">${u}</button>`).join('')}</div>
+    <p class="muted small">You can change this later on the Live screen.</p>${next()}`;
+  else if (step === 'maxes') el.innerHTML = `
+    <h2>Your current maxes</h2>
+    <p class="muted">The heaviest single you could do <b>today</b>. A good guess is fine. Leave blank if you don't know.</p>
+    ${['squat', 'bench', 'deadlift'].map((n) => { const L = liftCfg(n); return `
+      <label class="maxrow"><span>${liftTitle(n)}</span><input type="number" inputmode="decimal" data-max="${n}" value="${wtIn(L.e1rm)}" placeholder="—"><em>${unit()}</em></label>`; }).join('')}
+    ${next()}`;
+  else if (step === 'mount') el.innerHTML = `
+    <h2>Charge & strap it on</h2>
+    <ol class="steps">
+      <li><b>Charge</b> with any USB-C cable. Full in about an hour.</li>
+      <li><b>Strap it to the bar shaft</b>, 5–8 cm inside the inner collar, between collar and hand. Pull the strap tight: it must not slip around the bar. Any angle works.</li>
+      <li><b>Never on the sleeve</b> (the part the plates go on): it spins and looks like a rolling bar.</li>
+      <li><b>Tap the button</b> to wake it. A <b class="blue">slow blue glow</b> means it's on and recording.</li>
+    </ol>${next()}`;
+  else if (step === 'connect') el.innerHTML = `
+    <h2>Connect</h2>
+    ${connected ? `<p class="okmsg">✓ Connected${S.status ? ` · battery ${S.status.bat < 0 ? 'USB' : S.status.bat + '%'}` : ''}</p>${next()}`
+    : navigator.bluetooth ? `<p class="muted">Tracker on (blue glow) and next to the phone. Tap Connect, then pick <b>BarTracker</b> from the list.</p>
+      <button class="primary big wide" data-w="connect">${S.linkState === 'connecting' ? 'Connecting…' : 'Connect tracker'}</button>
+      <p class="muted small">Not in the list? Tap the tracker's button and try again. On Android, allow "Nearby devices" if asked.</p>`
+    : `<p class="warn">${/iPhone|iPad/.test(navigator.userAgent) ? 'Safari can\'t talk to Bluetooth devices. Install the free <b>Bluefy</b> browser and open this page there.' : 'This browser has no Bluetooth for websites. Open this page in <b>Chrome</b>.'}</p>`}
+    ${connected ? '' : '<button class="ghost wide" data-w="next">Skip for now</button>'}`;
+  else if (step === 'calibrate') el.innerHTML = `
+    <h2>Teach it your numbers</h2>
+    <p class="muted">Everyone's bar speed near failure is different. Calibrating makes the RPE about twice as accurate.</p>
+    <button class="choice" data-w="guided"><b>Guided calibration workout</b><span>Recommended. 4 sets on your next squat, bench or deadlift day, about 10 minutes per lift. Do it one lift at a time.</span></button>
+    <button class="choice" data-w="import"><b>Import my training log</b><span>Have a spreadsheet with weight, reps and RPE? Get started from that.</span></button>
+    <button class="choice" data-w="next"><b>Later</b><span>Just train. After each hard set the app asks for your RPE and calibrates itself.</span></button>`;
+  else if (step === 'done') el.innerHTML = `
+    <h2>You're set</h2>
+    <ol class="steps">
+      <li><b>Before each set</b>: pick the lift and set the weight on the Live screen.</li>
+      <li><b>Between sets</b>: tap the tracker's button (purple flash) or just rest 2+ minutes.</li>
+      <li><b>After a hard set</b>: tap the RPE of your last rep when the app asks. That's how it keeps learning you.</li>
+      <li>Phone in your bag? No problem: the tracker records on its own and syncs when you open the app.</li>
+      <li><b>Hold the button 3 s</b> to switch it off. It also sleeps by itself after 20 min.</li>
+    </ol>${next('Start training')}`;
+  el.querySelectorAll('[data-w]').forEach((b) => (b.onclick = () => wizAction(b.dataset.w)));
+  el.querySelectorAll('[data-unit2]').forEach((b) => (b.onclick = async () => {
+    S.settings.unit = b.dataset.unit2; await saveSettings(); renderLiftSelects(); renderWizard();
+  }));
+  el.querySelectorAll('[data-max]').forEach((inp) => (inp.onchange = async () => {
+    liftCfg(inp.dataset.max).e1rm = wtFromInput(inp.value); await saveSettings(); renderLiftSelects(); sendLift();
+  }));
+}
+async function wizAction(a) {
+  if (a === 'next') {
+    if (WIZ[UX.wizStep] === 'done') { await finishWizard(); return; }
+    UX.wizStep = Math.min(WIZ.length - 1, UX.wizStep + 1);
+  } else if (a === 'back') UX.wizStep = Math.max(0, UX.wizStep - 1);
+  else if (a === 'connect') { await connect(false); }
+  else if (a === 'guided') { await finishWizard(); openCal(); return; }
+  else if (a === 'import') { await finishWizard(); showView('lifts'); $('impBox').open = true; $('impBox').scrollIntoView({ behavior: 'smooth' }); return; }
+  renderWizard();
+}
+function uxLinkState() {                          // connection changed: refresh whatever guide is open
+  if (!$('wiz').classList.contains('hidden')) renderWizard();
+  if (UX.cal && !$('cal').classList.contains('hidden')) renderCal();
+}
+
+/* ---------------- guided calibration ---------------- */
+// Light -> heavy, each set rated. Spreads the RPEs from ~6 to ~9, which is what the fit needs.
+const CAL_SETS = [{ p: 0.70, reps: 5 }, { p: 0.80, reps: 3 }, { p: 0.875, reps: 2 }, { p: 0.925, reps: 1, extra: true }];
+function openCal(lift) { UX.cal = { lift: lift || null, i: 0, phase: 'pick', results: [] }; openSheet('cal'); renderCal(); }
+function calReps() {                              // reps of the set started for the current step
+  const c = UX.cal; if (!c || c.afterId == null) return [];
+  const reps = [...S.reps.values()].filter((r) => r.id > c.afterId && effLift(r) === c.lift && !!r.demo === !!c.demo && r.boot === c.boot)
+    .sort((a, b) => a.id - b.id);
+  if (!reps.length) return [];
+  return reps.filter((r) => r.set === reps[0].set);
+}
+function renderCal() {
+  const c = UX.cal, el = $('calBody'); if (!c) return;
+  const connected = S.linkState === 'on';
+  if (c.phase === 'pick') {
+    el.innerHTML = `<h2>Guided calibration</h2>
+      <p class="muted">Pick the lift you're training today. You'll do 3–4 sets, light to heavy, and rate each one.</p>
+      ${['squat', 'bench', 'deadlift'].map((n) => { const L = liftCfg(n); return `<button class="choice" data-lift="${n}"><b>${liftTitle(n)}</b><span>${calLabel(L)}</span></button>`; }).join('')}`;
+    el.querySelectorAll('[data-lift]').forEach((b) => (b.onclick = () => { c.lift = b.dataset.lift; c.phase = liftCfg(c.lift).e1rm > 0 ? 'intro' : 'max'; renderCal(); }));
+  } else if (c.phase === 'max') {
+    el.innerHTML = `<h2>${liftTitle(c.lift)} max</h2>
+      <p class="muted">Your best single today, roughly. The sets are worked out from it.</p>
+      <label class="maxrow"><span>${liftTitle(c.lift)}</span><input id="calMax" type="number" inputmode="decimal" placeholder="—"><em>${unit()}</em></label>
+      <button class="primary big wide" id="calMaxOk">Next</button>`;
+    $('calMaxOk').onclick = async () => {
+      const kg = wtFromInput($('calMax').value); if (!(kg > 0)) { toast('Enter a weight'); return; }
+      liftCfg(c.lift).e1rm = kg; await saveSettings(); c.phase = 'intro'; renderCal();
+    };
+  } else if (c.phase === 'intro') {
+    const E = liftCfg(c.lift).e1rm;
+    el.innerHTML = `<h2>${liftTitle(c.lift)}: the plan</h2>
+      <p class="muted">Warm up as usual first (the tracker can stay on, warm-ups are ignored here).</p>
+      <ol class="plan">${CAL_SETS.map((s) => `<li><b>${wtShort(wtRound(E * s.p))} × ${s.reps}</b>${s.extra ? ' <span class="muted">(only if the last one felt OK)</span>' : ''}</li>`).join('')}</ol>
+      <p class="muted small">Every rep: controlled down, <b>as fast as you can up</b>. Stop at the given reps even if it feels easy. Rest 2–3 min between sets.</p>
+      ${connected ? '<button class="primary big wide" id="calGo">Start set 1</button>' : '<button class="primary big wide" id="calConn">Connect tracker first</button>'}`;
+    if ($('calGo')) $('calGo').onclick = () => calStartSet();
+    if ($('calConn')) $('calConn').onclick = async () => { await connect(false); renderCal(); };
+  } else if (c.phase === 'lift') {
+    const s = CAL_SETS[c.i], reps = calReps(), load = wtRound(liftCfg(c.lift).e1rm * s.p);
+    el.innerHTML = `<div class="stepno">Set ${c.i + 1}${s.extra ? '' : ' of 3'}</div>
+      <div class="bigload">${wtShort(load)}</div><div class="bigreps">× ${s.reps} rep${s.reps > 1 ? 's' : ''}</div>
+      <div class="counter"><b>${reps.length}</b><span>rep${reps.length === 1 ? '' : 's'} counted</span></div>
+      ${connected ? '' : '<p class="warn">Tracker not connected: reps still record on it and appear when it reconnects.</p>'}
+      <button class="primary big wide" id="calDone" ${reps.length ? '' : 'disabled'}>Done – rate this set</button>
+      <p class="muted small">Missed rep? Doesn't matter, finish the set and tap Done.</p>
+      <button class="ghost wide" id="calQuit">Stop calibration</button>`;
+    $('calDone').onclick = () => { c.phase = 'rate'; renderCal(); };
+    $('calQuit').onclick = () => calFinish();
+  } else if (c.phase === 'rate') {
+    const s = CAL_SETS[c.i], reps = calReps();
+    el.innerHTML = `<div class="stepno">Set ${c.i + 1}</div>
+      <h2>RPE of the last rep?</h2>
+      <p class="muted">${wtShort(wtRound(liftCfg(c.lift).e1rm * s.p))} × ${reps.length}</p>${rpeChips('calchips')}`;
+    el.querySelectorAll('.chip').forEach((b) => (b.onclick = () => pickChip(b, async () => {
+      const last = calReps().at(-1); if (!last) return;
+      last.actualRpe = +b.dataset.rpe; await DB.put('reps', last);
+      c.results.push({ load: wtRound(liftCfg(c.lift).e1rm * s.p), reps: calReps().length, rpe: last.actualRpe, mcv: last.mcv });
+      if (S.link && S.linkState === 'on') S.link.send({ c: 'newset' });
+      const nextI = c.i + 1;
+      if (nextI < CAL_SETS.length && !(CAL_SETS[nextI].extra && last.actualRpe >= 9.5)) { c.i = nextI; c.phase = 'rest'; renderCal(); }
+      else calFinish();
+    })));
+  } else if (c.phase === 'rest') {
+    const s = CAL_SETS[c.i];
+    el.innerHTML = `<h2>Rest 2–3 min</h2>
+      <p class="muted">Next: <b>${wtShort(wtRound(liftCfg(c.lift).e1rm * s.p))} × ${s.reps}</b>${s.extra ? '<br>Optional heavy single. Skip it if the last set was hard.' : ''}</p>
+      <button class="primary big wide" id="calGo">Start set ${c.i + 1}</button>
+      ${s.extra ? '<button class="ghost wide" id="calSkip">Skip, finish now</button>' : ''}`;
+    $('calGo').onclick = () => calStartSet();
+    if ($('calSkip')) $('calSkip').onclick = () => calFinish();
+  } else if (c.phase === 'result') {
+    el.innerHTML = c.resultHtml;
+    el.querySelectorAll('[data-c]').forEach((b) => (b.onclick = () => {
+      const a = b.dataset.c;
+      if (a === 'close') { closeSheet('cal'); UX.cal = null; renderLifts(); }
+      else if (a === 'another') { c.i = CAL_SETS.length - 1; c.phase = 'rest'; renderCal(); }
+      else if (a === 'backup') backupNow();
+      else if (a === 'next') openCal();
+    }));
+  }
+}
+async function calStartSet() {
+  const c = UX.cal, s = CAL_SETS[c.i], L = liftCfg(c.lift);
+  S.settings.lift = c.lift; L.load = wtRound(L.e1rm * s.p);
+  await saveSettings(); renderLiftSelects(); sendLift();
+  if (S.link && S.linkState === 'on') S.link.send({ c: 'newset' });
+  c.afterId = Math.max(0, ...[...S.reps.values()].filter((r) => !!r.demo === (S.link instanceof DemoLink)).map((r) => r.id));
+  c.demo = S.link instanceof DemoLink; c.boot = S.status ? S.status.boot : undefined;
+  if (c.boot === undefined) { const any = [...S.reps.values()].at(-1); c.boot = any ? any.boot : 0; }
+  c.phase = 'lift'; renderCal();
+}
+async function calFinish() {
+  const c = UX.cal, res = c.results.length >= 2 ? calibrate(c.lift, 'guided') : { ok: false, n: c.results.length };
+  if (res.ok) { await saveSettings(); sendLift(); }
+  const tbl = c.results.length ? `<table class="restbl"><tr><th>Set</th><th>Speed</th><th>RPE</th></tr>${c.results.map((r) =>
+    `<tr><td>${wtShort(r.load)} × ${r.reps}</td><td>${fmt(r.mcv)} m/s</td><td>${r.rpe}</td></tr>`).join('')}</table>` : '';
+  c.resultHtml = res.ok
+    ? `<h2>✓ ${liftTitle(c.lift)} calibrated</h2>${tbl}
+       <p>Your last-rep speed at failure: <b>${res.mvt} m/s</b>. Each rep you keep in reserve adds about <b>${res.d.toFixed(3)} m/s</b>.</p>
+       <p class="muted small">RPE estimates for ${c.lift} now use your numbers, on the phone and on the tracker. They keep improving as you rate sets.</p>
+       <button class="primary big wide" data-c="backup">Save a backup</button>
+       <button class="ghost wide" data-c="next">Calibrate another lift</button>
+       <button class="ghost wide" data-c="close">Done</button>`
+    : `<h2>Almost there</h2>${tbl}
+       <p>${res.bad ? 'Those sets don\'t show a clear trend yet. Usually the RPEs were too similar or one set was off.'
+                   : 'It needs at least 3 rated sets with different RPEs.'}</p>
+       <p class="muted small">One more heavier set usually fixes it, or skip it: the app keeps learning from the sets you rate while training.</p>
+       <button class="primary big wide" data-c="another">Do one more set</button>
+       <button class="ghost wide" data-c="close">Finish for now</button>`;
+  c.phase = 'result'; renderCal();
+}
+
+/* ---------------- "rate that set" (automatic calibration) ---------------- */
+function uxOnRep(m, isNew) {
+  if (!isNew || S.syncing) return;
+  if (UX.cal && (UX.cal.phase === 'lift')) { renderCal(); return; }
+  if (!$('rate').classList.contains('hidden')) closeSheet('rate');      // still lifting: not over yet
+  clearTimeout(UX.rateTimer);
+  if (S.settings.askRpe === false || UX.cal) return;
+  const key = { boot: m.boot, set: m.set, demo: !!m.demo, at: Date.now() };
+  UX.rateTimer = setTimeout(() => maybeAskRate(key), RATE_AFTER_MS);
+  UX.pendingRate = key;
+}
+const setKeyOf = (r) => ({ boot: r.boot, set: r.set, demo: !!r.demo });
+function isHardSet(reps) {                        // warm-ups (< 60 % of the max) are never asked
+  const last = reps.at(-1), L = liftCfg(effLift(last)), load = effLoad(last);
+  return (L.e1rm > 0 && load > 0) ? load >= 0.6 * L.e1rm : repRpe(last) >= 6.5;
+}
+const isRated = (reps) => reps.some((r) => r.actualRpe != null);
+function maybeAskRate(key) {                       // live: the set just ended
+  if (!key || UX.cal || S.settings.askRpe === false) return;
+  if (document.hidden) return;                    // asked when the app comes back (visibilitychange)
+  if (Date.now() - key.at > 10 * 60000) return;   // too long ago to remember
+  const reps = setReps(key.boot, key.set, key.demo); if (!reps.length || isRated(reps) || !isHardSet(reps)) return;
+  UX.pendingRate = null; UX.rateQueue = [];
+  showRate(key, 'live');
+  if (navigator.vibrate) navigator.vibrate(40);
+}
+// Sets the phone never saw live (recorded offline, then synced): rate them one after another.
+function unratedSince(afterId) {
+  const sets = new Map();
+  for (const r of S.reps.values()) {
+    if (r.demo || r.id <= afterId) continue;
+    const k = r.boot + '-' + r.set; if (!sets.has(k)) sets.set(k, r);
+  }
+  return [...sets.values()].map(setKeyOf).filter((k) => { const reps = setReps(k.boot, k.set, k.demo); return reps.length && !isRated(reps) && isHardSet(reps); })
+    .sort((x, y) => setReps(x.boot, x.set, x.demo)[0].id - setReps(y.boot, y.set, y.demo)[0].id).slice(-12);   // newest 12 at most
+}
+function offerSyncedRatings(afterId) {
+  if (S.settings.askRpe === false || UX.cal || FW.run || !$('wiz').classList.contains('hidden') || !$('rate').classList.contains('hidden')) return false;
+  const q = unratedSince(afterId); if (!q.length) return false;
+  UX.rateQueue = q.slice(1); UX.rateTotal = q.length;
+  showRate(q[0], 'review');
+  return true;
+}
+function rateSet(key) { UX.rateQueue = []; UX.rateTotal = 1; showRate(key, 'review'); }   // from History
+function showRate(key, mode) {
+  const reps = setReps(key.boot, key.set, key.demo); if (!reps.length) return;
+  const last = reps.at(-1);
+  UX.rateSet = key; UX.rateMode = mode;
+  const when = mode === 'review' && last.ts ? ' · ' + new Date(last.ts * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+  $('rateTitle').textContent = `${liftTitle(effLift(last))} · ${reps.length} rep${reps.length > 1 ? 's' : ''}${when}`;
+  const done = (UX.rateTotal || 1) - (UX.rateQueue || []).length;
+  $('rateCount').textContent = mode === 'review' && UX.rateTotal > 1 ? `Synced set ${done} of ${UX.rateTotal}` : '';
+  $('rateSkipAll').style.display = (UX.rateQueue || []).length ? '' : 'none';
+  $('rateLoad').value = wtIn(effLoad(last)); $('rateUnit').textContent = unit();
+  $('rateChips').innerHTML = rpeChips('ratechips');
+  const cur = reps.find((r) => r.actualRpe != null);
+  if (cur) { const b = $('rateChips').querySelector(`.chip[data-rpe="${cur.actualRpe}"]`); if (b) b.classList.add('sel'); }
+  $('rateChips').querySelectorAll('.chip').forEach((b) => (b.onclick = () => pickChip(b, () => submitRate(+b.dataset.rpe))));
+  openSheet('rate');
+}
+function nextRate(changed) {
+  const q = UX.rateQueue || [];
+  if (q.length) { showRate(q.shift(), 'review'); return; }
+  UX.rateTotal = 0;
+  if (changed) { const t = UX.lastCalMsg; UX.lastCalMsg = ''; if (t) toast(t, 3500); }
+}
+function stepRateLoad(dir) {
+  const step = unit() === 'lb' ? 5 : 2.5, x = parseFloat($('rateLoad').value) || 0;
+  $('rateLoad').value = num1(Math.max(0, x + dir * step));
+}
+async function submitRate(rpe) {
+  const key = UX.rateSet, mode = UX.rateMode; closeSheet('rate'); if (!key) return;
+  const reps = setReps(key.boot, key.set, key.demo); if (!reps.length) return;
+  const last = reps.at(-1), kg = wtFromInput($('rateLoad').value);
+  if (kg > 0 && Math.abs(kg - effLoad(last)) > 0.01) {               // weight was wrong in the app: fix the set ...
+    for (const r of reps) { r.loadEdit = Math.abs(kg - r.load) > 0.01 ? kg : undefined; await DB.put('reps', r); }
+    const L = liftCfg(effLift(last));
+    if (mode === 'live' && S.settings.lift === L.name) { L.load = kg; renderLiftSelects(); sendLift(); }   // ... and the next one
+  }
+  for (const r of reps) if (r !== last && r.actualRpe != null) { r.actualRpe = undefined; await DB.put('reps', r); }   // one rating per set
+  last.actualRpe = rpe; await DB.put('reps', last);
+  if (mode === 'live' && S.link && S.linkState === 'on' && S.currentSet && S.currentSet.set === key.set) S.link.send({ c: 'newset' });   // close the set
+  UX.rateSet = null;
+  const lift = effLift(last), L = liftCfg(lift), before = L.cal;
+  const res = calibrate(lift, 'auto');
+  if (res.ok) { await saveSettings(); sendLift(); }
+  UX.lastCalMsg = res.ok ? (before ? `Saved. ${liftTitle(lift)} calibration updated.` : `Saved. ${liftTitle(lift)} is now calibrated to you!`)
+    : res.n < 3 ? `Saved. ${3 - res.n} more rated set${3 - res.n > 1 ? 's' : ''} and ${lift} is calibrated.` : 'Saved.';
+  renderCurSet(); renderTiles(); if (isView('history')) renderHistory(); if (isView('lifts')) renderLifts();
+  nextRate(true);
+}
+
+/* ---------------- backup / restore ---------------- */
+async function backupNow() {
+  const data = { app: 'bartracker', v: 1, created: new Date().toISOString(), appVersion: APP_VERSION,
+    settings: S.settings, reps: [...S.reps.values()].filter((r) => !r.demo), manualLog: S.manualLog || [], ignLog: S.ignLog || [] };
+  const name = `bartracker-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const ok = await saveText(name, JSON.stringify(data), 'application/json');
+  if (ok) { S.settings.lastBackup = Date.now(); await saveSettings(); renderBackup(); toast('Backup saved. Keep it somewhere safe (Drive, email to yourself).', 4500); }
+  else toast('Could not save the file on this browser', 4000);
+}
+async function restoreFrom(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch { toast('That file isn\'t a Bar Tracker backup', 4000); return; }
+  if (!data || data.app !== 'bartracker' || !data.settings || !Array.isArray(data.reps)) { toast('That file isn\'t a Bar Tracker backup', 4000); return; }
+  const lifts = (data.settings.lifts || []).filter((l) => l.cal).map((l) => l.name);
+  if (!confirm(`Restore this backup from ${new Date(data.created).toLocaleDateString()}?\n\n- ${data.reps.length} reps (added to what's here)\n- Lift settings${lifts.length ? ' + calibration (' + lifts.join(', ') + ')' : ''} (replace the current ones)`)) return;
+  S.settings = { ...S.settings, ...data.settings, onboarded: true };
+  for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
+  for (const r of data.reps) { if (!r || !r.key) continue; S.reps.set(r.key, r); await DB.put('reps', r); }
+  S.manualLog = data.manualLog || S.manualLog; await saveManual();
+  await saveSettings(); sendLift();
+  renderLiftSelects(); renderLifts(); renderHistory(); renderCurSet(); renderTiles(); renderBackup(); applyUnitUi();
+  toast(`Restored ${data.reps.length} reps and your lift settings`, 4000);
+}
+function renderBackup() {
+  const t = S.settings.lastBackup, cal = S.settings.lifts.filter((l) => l.cal).length;
+  const days = t ? Math.floor((Date.now() - t) / 864e5) : null;
+  $('backupInfo').innerHTML = t ? `Last backup: ${days === 0 ? 'today' : days === 1 ? 'yesterday' : days + ' days ago'}`
+    : cal ? '<span class="warnc">No backup yet. Your calibration only lives on this phone.</span>' : 'No backup yet.';
+}
+
 async function init() {
   await DB.open();
   const st = await DB.get('kv', 'settings');
@@ -1309,6 +1771,14 @@ async function init() {
   // back from the camera / another app: catch up on anything recorded meanwhile
   checkFirmware();
   window.addEventListener('beforeunload', (e) => { if (FW.run) { e.preventDefault(); e.returnValue = ''; } });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && real()) requestSync(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (real()) requestSync();
+    if (UX.pendingRate) setTimeout(() => maybeAskRate(UX.pendingRate), 1500);   // set finished while you were away
+  });
+  renderBackup(); $('askRpeToggle').checked = S.settings.askRpe !== false;
+  const params = new URLSearchParams(location.search);
+  if (!S.settings.onboarded && S.reps.size === 0 && !params.has('demo')) startWizard();
+  else if (!S.settings.onboarded) { S.settings.onboarded = true; saveSettings(); }   // existing user: no wizard
 }
 init();

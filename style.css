@@ -47,7 +47,7 @@ main{padding:10px 12px;max-width:760px;margin:0 auto}
 .cardhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:700;
   font-family:var(--font);text-transform:uppercase;letter-spacing:.07em;font-size:13px}
 .row{display:flex;gap:8px;align-items:flex-end;margin:6px 0}.row.gap{gap:8px}.row.wrap{flex-wrap:wrap}.grow{flex:1}
-label{display:flex;flex-direction:column;font-size:11px;color:var(--muted);gap:4px;font-family:var(--font);text-transform:uppercase;letter-spacing:.07em}
+label,.field{display:flex;flex-direction:column;font-size:11px;color:var(--muted);gap:4px;font-family:var(--font);text-transform:uppercase;letter-spacing:.07em}
 label.check{flex-direction:row;align-items:center;gap:8px;margin:8px 0;font-size:12px}
 label.check input{clip-path:none;accent-color:var(--accent);width:18px;height:18px}
 input,select{background:var(--card2);color:var(--text);border:0;border-bottom:2px solid var(--line);padding:10px;font-size:16px;min-width:0;
@@ -56,9 +56,11 @@ input:focus,select:focus{border-bottom-color:var(--accent)}
 input[type=number]{width:92px}
 button{font:inherit;font-family:var(--font);font-weight:700;text-transform:uppercase;letter-spacing:.07em;font-size:14px;
   border:0;padding:12px 16px;color:var(--text);background:var(--card2);cursor:pointer}
-button:active{transform:scale(.97)}button:disabled{opacity:.35}
+button{transition:transform .08s ease-out,background-color .12s,box-shadow .12s,filter .12s}button:disabled{opacity:.35}
+/* pressed: shrinks, lights up and gets an orange edge. .pressed is held >= 140 ms by app.js so even a quick tap shows */
+
 button.primary{background:var(--accent);color:var(--accent-ink)}
-button.primary:active{background:#ff8a47}
+
 button.danger{background:rgba(255,77,77,.16);color:#ff8f8f}
 button.ghost{background:var(--card2);box-shadow:inset 3px 0 0 var(--line)}
 button.big{font-size:18px;padding:15px 26px;margin:6px}
@@ -192,3 +194,66 @@ input[type=range]{padding:0;background:none;border:0;clip-path:none;accent-color
   .boot .bootcore *,.boot .bootscan{animation-duration:.01s!important;animation-delay:0s!important}
   .boot.up.run,.boot.down.run .bootcore{animation:none!important}
 }
+
+/* ---- easy mode: setup guide, guided calibration, rate sheet ---- */
+button.wide{width:100%;margin:6px 0}
+.guide .sheethead{gap:8px}
+.guidebody{padding:18px 18px 40px;max-width:520px;margin:0 auto}
+.guidebody h2{font-size:22px;margin-top:8px}.guidebody h2::before{content:"›› ";color:var(--accent)}
+.lead{font-size:17px;line-height:1.45}
+.dots{display:flex;gap:6px}.dots i{width:9px;height:9px;background:var(--line);transform:rotate(45deg)}
+.dots i.done{background:var(--muted)}.dots i.on{background:var(--accent)}
+.bigchoice{display:flex;gap:10px;margin:14px 0}.bigchoice button{flex:1;font-size:26px;padding:22px 0}
+.bigchoice button.sel{background:var(--accent);color:var(--accent-ink)}
+.maxrow{flex-direction:row;align-items:center;gap:10px;margin:10px 0;font-size:16px;color:var(--text)}
+.maxrow span{flex:1;font-size:16px}.maxrow input{width:120px;font-size:20px;text-align:right}.maxrow em{font-style:normal;color:var(--muted);width:24px}
+.steps{padding-left:20px;line-height:1.5}.steps li{margin:0 0 10px}
+.blue{color:#5aa8ff}
+.okmsg{font-size:18px;color:var(--green);font-family:var(--font);letter-spacing:.06em;text-transform:uppercase}
+.warn{background:rgba(255,194,61,.12);color:var(--amber);padding:10px 12px}
+.warnc{color:var(--amber)}
+.choice{display:flex;flex-direction:column;align-items:flex-start;gap:4px;width:100%;text-align:left;margin:8px 0;padding:14px 16px;
+  text-transform:none;letter-spacing:0;font-family:inherit;font-weight:400;box-shadow:inset 3px 0 0 var(--accent)}
+.choice b{font-family:var(--font);text-transform:uppercase;letter-spacing:.07em;font-size:16px}.choice span{color:var(--muted);font-size:13px;line-height:1.35}
+.plan{font-size:18px;line-height:1.7;padding-left:24px;font-family:var(--font)}
+.stepno{font-family:var(--font);text-transform:uppercase;letter-spacing:.12em;color:var(--muted);text-align:center;margin-top:8px}
+.bigload{font-family:var(--font);font-size:54px;font-weight:700;text-align:center;line-height:1.05;margin-top:10px}
+.bigreps{font-family:var(--font);font-size:26px;text-align:center;color:var(--accent);margin-bottom:16px}
+.counter{display:flex;flex-direction:column;align-items:center;margin:10px 0 18px}.counter b{font-family:var(--font);font-size:64px;line-height:1}
+.counter span{color:var(--muted);font-family:var(--font);text-transform:uppercase;letter-spacing:.1em;font-size:12px}
+.chips{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
+.chip{display:flex;flex-direction:column;align-items:center;padding:12px 4px;gap:2px}
+.chip b{font-size:24px}.chip small{font-size:10px;color:var(--muted);letter-spacing:.04em}
+.chip:active,.chip.pressed,.chip.picked{background:var(--accent);color:var(--accent-ink);filter:none}
+.chip:active small,.chip.pressed small,.chip.picked small{color:var(--accent-ink)}
+@media (hover:hover){.chip:hover{box-shadow:inset 0 0 0 2px var(--accent)}}
+.restbl{width:100%;border-collapse:collapse;margin:10px 0;font-family:var(--font)}.restbl td,.restbl th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left}
+.restbl th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.ratesheet{position:fixed;left:0;right:0;bottom:0;z-index:12;background:var(--card);padding:12px 14px calc(16px + env(safe-area-inset-bottom));
+  box-shadow:0 -10px 30px rgba(0,0,0,.55),inset 0 3px 0 var(--accent);max-width:760px;margin:0 auto}
+.ratesheet.hidden{display:none}
+.ratehead{display:flex;justify-content:space-between;align-items:center;font-family:var(--font);text-transform:uppercase;letter-spacing:.08em;font-size:15px;font-weight:700}
+.ratehead button{padding:8px 14px}
+.ratelbl{font-size:20px;font-family:var(--font);text-transform:uppercase;letter-spacing:.06em;margin-top:6px}
+.raterow{display:flex;align-items:center;gap:10px;justify-content:flex-end}
+.stepper{display:flex;align-items:stretch;gap:0}.stepper button{padding:8px 14px;font-size:18px}.stepper input{width:84px;text-align:center}
+.liftrow .stepper input{width:84px}
+.lifthead{display:flex;align-items:center;gap:4px}.badge.off{background:var(--card2);color:var(--muted)}
+.adv{margin-top:6px}.adv summary,.collapsible>summary{cursor:pointer;color:var(--muted);font-family:var(--font);text-transform:uppercase;letter-spacing:.06em;font-size:12px}
+.collapsible>summary{list-style:none}.collapsible>summary h3{display:inline;font-size:15px;color:var(--text)}
+.collapsible>summary::after{content:" ▾";color:var(--muted)}
+.filebtn{position:relative;display:flex;align-items:center;justify-content:center;background:var(--card2);color:var(--text);padding:12px 16px;font-size:14px;font-weight:700;cursor:pointer;
+  clip-path:polygon(var(--cut-s) 0,100% 0,100% calc(100% - var(--cut-s)),calc(100% - var(--cut-s)) 100%,0 100%,0 var(--cut-s))}
+.filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.ratecount{display:flex;justify-content:space-between;align-items:center;min-height:4px}
+.linkbtn{background:none;clip-path:none;padding:4px 0;color:var(--muted);font-size:11px;text-decoration:underline}
+.chip.sel{background:var(--accent-dim);box-shadow:inset 0 0 0 2px var(--accent)}
+.ratebtn{align-self:flex-start;margin-top:6px;padding:7px 12px;font-size:12px;background:var(--accent);color:var(--accent-ink)}
+.ratebtn.done{background:var(--accent-dim);color:var(--accent)}
+.ratebtn.quiet{background:var(--card2);color:var(--muted)}
+#tabs button.pressed{box-shadow:inset 0 3px 0 var(--accent);background:var(--accent-dim);filter:none}
+/* pressed state last so it wins over .ghost / .danger / .seg styles. Driven by app.js only (:active also fires for
+   a <label>'s first button, which made the wrong button light up) */
+button.pressed,button.ghost.pressed,button.danger.pressed,.seg button.pressed,.filebtn.pressed{transform:scale(.94);filter:brightness(1.5);box-shadow:inset 0 0 0 2px var(--accent)}
+button.primary.pressed,.seg button.active.pressed{background:#ffa066;color:var(--accent-ink);filter:none;box-shadow:inset 0 0 0 2px rgba(255,255,255,.8)}
+#tabs button.pressed{transform:none}

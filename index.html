@@ -29,8 +29,8 @@
     <div class="card">
       <div class="row">
         <label class="grow">Lift<select id="liftSel"></select></label>
-        <label><span>Load <span class="u">kg</span></span><input id="loadIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0"><span class="conv" id="loadConv"></span></label>
-        <label><span>e1RM <span class="u">kg</span></span><input id="e1rmIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0"><span class="conv" id="e1rmConv"></span></label>
+        <div class="field"><span>Weight on the bar <span class="u">kg</span></span><span class="stepper"><button id="loadMinus" type="button" aria-label="Less weight">−</button><input id="loadIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0" aria-label="Weight on the bar"><button id="loadPlus" type="button" aria-label="More weight">+</button></span><span class="conv" id="loadConv"></span></div>
+        <label><span>Max <span class="u">kg</span></span><input id="e1rmIn" class="wt" type="number" inputmode="decimal" step="2.5" min="0"><span class="conv" id="e1rmConv"></span></label>
       </div>
       <div class="row unitrow"><span class="muted small">Units</span>
         <div class="seg"><button data-unit="kg">kg</button><button data-unit="lb">lb</button></div></div>
@@ -75,16 +75,16 @@
   <!-- ================= LIFTS ================= -->
   <section id="view-lifts" class="view">
     <div class="card">
-      <h3>Lifts & RPE model</h3>
-      <p class="muted small">RPE = 10 − (velocity − MVT) ÷ d. Log your actual RPE on a few reps (tap a rep → player), then Calibrate.</p>
+      <h3>Your lifts</h3>
+      <p class="muted small">Calibrated lifts get about twice as accurate RPEs. Tap <b>Calibrate</b> for a short guided workout, or just rate your hard sets when the app asks: it calibrates itself after 3.</p>
+      <button id="btnCalGuided" class="primary wide">Guided calibration workout</button>
       <div id="liftList"></div>
       <div class="row gap">
         <input id="newLiftName" class="grow" placeholder="Custom lift name (e.g. front squat)">
         <button id="btnAddLift" class="ghost">Add</button>
       </div>
     </div>
-    <div class="card">
-      <h3>Calibrate from a training log</h3>
+    <details class="card collapsible" id="impBox"><summary><h3>Calibrate from a training log</h3></summary>
       <p class="muted small">Skip the calibration sets: import your existing log (CSV, Excel, or rows pasted from Google Sheets / Notes). Each set needs <b>lift, weight, reps</b> and <b>RPE or RIR</b>; a date and bar speed help if you have them. The app's own CSV export works too.</p>
       <div class="row gap wrap">
         <label class="grow">Log file<input id="impFile" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.ods"></label>
@@ -109,23 +109,36 @@
         <button id="btnImpApply" class="primary grow" style="display:none">Apply to ticked lifts</button>
         <button id="btnImpTemplate" class="ghost">Template</button>
       </div>
-    </div>
+    </details>
   </section>
 
   <!-- ================= DEVICE ================= -->
   <section id="view-device" class="view">
     <div class="card">
+      <h3>Setup & backup</h3>
+      <label class="check"><input type="checkbox" id="askRpeToggle" checked> Ask for my RPE after hard sets (keeps the calibration learning)</label>
+      <p id="backupInfo" class="small muted"></p>
+      <div class="row gap wrap">
+        <button id="btnBackup" class="primary grow">Back up to a file</button>
+        <label class="filebtn grow">Restore a backup<input id="restoreFile" type="file" accept=".json,application/json"></label>
+      </div>
+      <p class="muted small">The backup holds your calibration, settings and workouts. Restore it on a new phone or after clearing the browser.</p>
+      <button id="btnSetup" class="ghost wide">Run the setup guide again</button>
+    </div>
+    <div class="card">
       <h3>Tracker</h3>
       <dl id="devInfo" class="kv"></dl>
       <div class="row gap wrap">
         <button id="btnDevSync" class="ghost grow">Sync now</button>
-        <button id="btnClearSynced" class="ghost grow">Free synced flash</button>
+        <button id="btnDisconnect" class="ghost grow">Disconnect</button>
       </div>
-      <div class="row gap wrap">
-        <button id="btnClearAll" class="danger grow">Erase tracker log</button>
-        <button id="btnSleep" class="ghost grow">Power off tracker</button>
-      </div>
-      <div class="row gap"><button id="btnDisconnect" class="ghost grow">Disconnect</button></div>
+      <details class="adv"><summary>Maintenance</summary>
+        <div class="row gap wrap">
+          <button id="btnClearSynced" class="ghost grow">Free synced flash</button>
+          <button id="btnSleep" class="ghost grow">Power off tracker</button>
+        </div>
+        <div class="row gap"><button id="btnClearAll" class="danger grow">Erase tracker log</button></div>
+      </details>
       <label class="check"><input type="checkbox" id="bootFxToggle" checked> Boot-up / boot-down animation and sound</label>
       <div class="row gap"><button id="btnFxTest" class="ghost grow">Test animation</button><span class="muted small">App <span id="appVer"></span></span></div>
     </div>
@@ -195,6 +208,29 @@
       <div class="row gap"><button id="edSave" class="primary grow">Save</button><button id="edDelete" class="danger">Delete rep</button></div>
     </div>
   </div>
+</div>
+
+<!-- ================= SETUP GUIDE ================= -->
+<div id="wiz" class="sheet guide hidden" role="dialog" aria-label="Setup">
+  <div class="sheethead"><button id="wizBack" class="ghost">‹ Back</button><span id="wizDots" class="dots"></span><button id="wizClose" class="ghost">✕</button></div>
+  <div id="wizBody" class="guidebody"></div>
+</div>
+
+<!-- ================= GUIDED CALIBRATION ================= -->
+<div id="cal" class="sheet guide hidden" role="dialog" aria-label="Guided calibration">
+  <div class="sheethead"><span></span><span>Calibration</span><button id="calClose" class="ghost">✕</button></div>
+  <div id="calBody" class="guidebody"></div>
+</div>
+
+<!-- ================= RATE THE SET (bottom sheet) ================= -->
+<div id="rate" class="ratesheet hidden" role="dialog" aria-label="Rate the set">
+  <div class="ratehead"><span id="rateTitle">Set</span><button id="rateSkip" class="ghost">Skip</button></div>
+  <div class="ratecount"><span id="rateCount" class="muted small"></span><button id="rateSkipAll" class="linkbtn" style="display:none">Skip the rest</button></div>
+  <div class="ratelbl">RPE of the last rep?</div>
+  <div id="rateChips"></div>
+  <div class="raterow"><span class="muted small">Weight</span>
+    <span class="stepper"><button id="rateMinus" type="button">−</button><input id="rateLoad" type="number" inputmode="decimal"><button id="ratePlus" type="button">+</button></span>
+    <span id="rateUnit" class="muted">kg</span></div>
 </div>
 
 <div id="toast" class="toast hidden"></div>

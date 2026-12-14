@@ -190,21 +190,26 @@ function repRpe(r) {                                  // same inputs the tracker
   return estRpeSet(r.mcv, lift, vRef, gaps, i + 1, vBest, effLoad(r) || 0, prev);
 }
 
-// Fit MVT and d from reps where you logged an actual RPE:  v = MVT + d * RIR  (least squares)
+// Fit MVT and d from the sets you rated:  v = MVT + d * RIR.
+// Anchored to the research values (MVT +/-0.05 m/s, d +/-0.008 m/s per rep, speed scatter 0.025 m/s; a Bayesian
+// line fit): your sets move the line as far as they can show. Easy sets (RPE 6-8) pin down how fast you move at a
+// given effort; where they can't show the slope near failure, the research slope fills in. So no max-effort sets are
+// needed and one rated set already helps. Simulated (3.17): RPE error 1.03 uncalibrated -> 0.57 after one set at
+// RPE 6-8, 0.47 after three; a plain fit needed sets up to RPE 10 and still did worse (0.66 with three).
 function calibrate(liftName, src = 'tracker') {
   const pts = [...S.reps.values()]
     .filter((r) => effLift(r) === liftName && r.actualRpe != null && !r.demo)
     .sort((a, b) => (b.ts || 0) - (a.ts || 0) || b.id - a.id).slice(0, 30)     // newest 30: you change as you get stronger
     .map((r) => ({ x: 10 - r.actualRpe, y: r.mcv }));
-  const distinct = new Set(pts.map((p) => p.x)).size;
-  if (pts.length < 3 || distinct < 2) return { ok: false, n: pts.length };
-  const n = pts.length, mx = pts.reduce((a, p) => a + p.x, 0) / n, my = pts.reduce((a, p) => a + p.y, 0) / n;
-  let sxy = 0, sxx = 0;
-  for (const p of pts) { sxy += (p.x - mx) * (p.y - my); sxx += (p.x - mx) ** 2; }
-  const d = sxy / sxx, mvt = my - d * mx;
-  if (!(d > 0.005) || d > 0.2 || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
-  const L = liftCfg(liftName);
-  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true; L.calSrc = src; L.calAt = Date.now();
+  const n = pts.length;
+  if (!n) return { ok: false, n: 0 };
+  const L = liftCfg(liftName), def = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
+  const m0 = def.mvt, d0 = 2.78 * def.k, sr = 0.025, pm = (sr / 0.05) ** 2, pd = (sr / 0.008) ** 2;
+  let a11 = pm, a12 = 0, a22 = pd, b1 = pm * m0, b2 = pd * d0;
+  for (const p of pts) { a11 += 1; a12 += p.x; a22 += p.x * p.x; b1 += p.y; b2 += p.x * p.y; }
+  const det = a11 * a22 - a12 * a12, mvt = (b1 * a22 - a12 * b2) / det, d = (a11 * b2 - a12 * b1) / det;
+  if (!(d > 0.01) || d > 0.12 || !(mvt > 0.03) || mvt > 0.8) return { ok: false, n, bad: true };
+  L.d = +d.toFixed(4); L.mvt = +mvt.toFixed(3); L.cal = true; L.calSrc = src; L.calAt = Date.now(); L.calN = n;
   return { ok: true, n, d: L.d, mvt: L.mvt };
 }
 
@@ -570,7 +575,7 @@ class DemoLink {
  *  Boot up / boot down: mecha HUD animation + synthesized sound on connect / disconnect
  *  (Web Audio, no sound files). Tap the overlay to skip. Off switch in the Tracker tab.
  * ===================================================================== */
-const APP_VERSION = '3.16';
+const APP_VERSION = '3.18';
 const FX = { ctx: null, timer: null, quiet: false, userConnect: false };
 const fxOn = () => S.settings.bootFx !== false;
 function audio() {                                     // must first be created inside a tap (iOS rule)
@@ -667,8 +672,11 @@ async function handleMsg(m) {
   }
   switch (m.t) {
     case 'st': {
-      const first = !S.status;
+      const first = !S.status, prev = S.status;
       S.status = m;
+      if (real() && !m.sensor && (first || prev.sensor)) {          // fw 3.7 watchdog: motion sensor stopped answering
+        toast('The tracker\'s motion sensor isn\'t responding, so reps can\'t count. It is restarting it. If the light stays yellow, the small cable inside the tracker is loose.', 10000);
+      } else if (real() && m.sensor && prev && !prev.sensor) toast('Motion sensor is back. Reps count again.', 4000);
       // The tracker has reps this phone never received (e.g. the app was in the background while you
       // filmed the set: Bluetooth stayed up but the live messages were lost) -> fetch them from its log.
       if (!first && real() && m.last > S.maxSeen && !S.syncing && !m.sync && Date.now() - (S.lastSyncReq || 0) > 4000) requestSync();
@@ -941,7 +949,7 @@ function renderLifts() {
       if (b.dataset.a === 'cal') {
         const res = calibrate(L.name, 'auto');
         if (res.ok) toast(`${L.name}: MVT ${res.mvt} m/s, d ${res.d} m/s per rep (from ${res.n} sets)`, 4500);
-        else toast(res.bad ? 'Those ratings don\'t show a clear trend yet. Rate a wider range (e.g. RPE 6 to 10).' : `Need at least 3 rated sets at 2+ different RPEs (have ${res.n}).`, 4500);
+        else toast(res.bad ? 'Those ratings don\'t fit the bar speeds. Check for a mis-rated set in History.' : 'Rate at least one set first (History → Rate this set).', 4500);
       } else if (b.dataset.a === 'reset') {
         if (!confirm(`Reset ${L.name} to the starting values? Its calibration is removed.`)) return;
         const d = DEFAULT_LIFTS.find((x) => x.name === L.name) || liftDefaults(L.name);
@@ -966,7 +974,7 @@ function renderDevice() {
   renderIgnored(); renderFirmware();
   const s = S.status;
   const rows = s && S.linkState === 'on' ? [
-    ['Firmware', s.fw], ['Sensor', s.sensor ? 'OK' : 'NOT FOUND'], ['Battery', s.bat < 0 ? 'USB / none' : `${s.bat}% (${(s.mv / 1000).toFixed(2)} V)`],
+    ['Firmware', s.fw], ['Sensor', s.sensor ? `OK${s.srst ? ` (restarted ${s.srst}× since power-on)` : ''}` : 'NOT RESPONDING'], ['Battery', s.bat < 0 ? 'USB / none' : `${s.bat}% (${(s.mv / 1000).toFixed(2)} V)`],
     ['Flash log', `${(s.fsU / 1024).toFixed(0)} / ${(s.fsT / 1024).toFixed(0)} KB`], ['Last rep id', s.last], ['Synced up to', s.acked],
     ['Boot #', s.boot], ['Uptime', `${Math.round(s.up / 60000)} min`], ['Clock set', s.timeOk ? 'yes' : 'no'],
   ] : [['Status', 'not connected']];
@@ -1552,7 +1560,7 @@ function renderCal() {
     el.innerHTML = `<h2>${liftTitle(c.lift)}: the plan</h2>
       <p class="muted">Warm up as usual first (the tracker can stay on, warm-ups are ignored here).</p>
       <ol class="plan">${CAL_SETS.map((s) => `<li><b>${wtShort(wtRound(E * s.p))} × ${s.reps}</b>${s.extra ? ' <span class="muted">(only if the last one felt OK)</span>' : ''}</li>`).join('')}</ol>
-      <p class="muted small">Every rep: controlled down, <b>as fast as you can up</b>. Stop at the given reps even if it feels easy. Rest 2–3 min between sets.</p>
+      <p class="muted small">No max-out needed: hard-but-clean sets (RPE 6–9) calibrate just as well. Every rep: controlled down, <b>as fast as you can up</b>. Stop at the given reps even if it feels easy. Rest 2–3 min between sets.</p>
       ${connected ? '<button class="primary big wide" id="calGo">Start set 1</button>' : '<button class="primary big wide" id="calConn">Connect tracker first</button>'}`;
     if ($('calGo')) $('calGo').onclick = () => calStartSet();
     if ($('calConn')) $('calConn').onclick = async () => { await connect(false); renderCal(); };
@@ -1611,7 +1619,7 @@ async function calStartSet() {
   c.phase = 'lift'; renderCal();
 }
 async function calFinish() {
-  const c = UX.cal, res = c.results.length >= 2 ? calibrate(c.lift, 'guided') : { ok: false, n: c.results.length };
+  const c = UX.cal, res = c.results.length >= 1 ? calibrate(c.lift, 'guided') : { ok: false, n: 0 };
   if (res.ok) { await saveSettings(); sendLift(); }
   const tbl = c.results.length ? `<table class="restbl"><tr><th>Set</th><th>Speed</th><th>RPE</th></tr>${c.results.map((r) =>
     `<tr><td>${wtShort(r.load)} × ${r.reps}</td><td>${fmt(r.mcv)} m/s</td><td>${r.rpe}</td></tr>`).join('')}</table>` : '';
@@ -1623,8 +1631,8 @@ async function calFinish() {
        <button class="ghost wide" data-c="next">Calibrate another lift</button>
        <button class="ghost wide" data-c="close">Done</button>`
     : `<h2>Almost there</h2>${tbl}
-       <p>${res.bad ? 'Those sets don\'t show a clear trend yet. Usually the RPEs were too similar or one set was off.'
-                   : 'It needs at least 3 rated sets with different RPEs.'}</p>
+       <p>${res.bad ? 'Those ratings don\'t fit the bar speeds (one set was probably off, e.g. a missed or extra rep).'
+                   : 'Rate at least one set to calibrate.'}</p>
        <p class="muted small">One more heavier set usually fixes it, or skip it: the app keeps learning from the sets you rate while training.</p>
        <button class="primary big wide" data-c="another">Do one more set</button>
        <button class="ghost wide" data-c="close">Finish for now</button>`;
@@ -1717,8 +1725,8 @@ async function submitRate(rpe) {
   const lift = effLift(last), L = liftCfg(lift), before = L.cal;
   const res = calibrate(lift, 'auto');
   if (res.ok) { await saveSettings(); sendLift(); }
-  UX.lastCalMsg = res.ok ? (before ? `Saved. ${liftTitle(lift)} calibration updated.` : `Saved. ${liftTitle(lift)} is now calibrated to you!`)
-    : res.n < 3 ? `Saved. ${3 - res.n} more rated set${3 - res.n > 1 ? 's' : ''} and ${lift} is calibrated.` : 'Saved.';
+  UX.lastCalMsg = res.ok ? (before ? `Saved. ${liftTitle(lift)} calibration updated (${res.n} set${res.n > 1 ? 's' : ''}).` : `Saved. ${liftTitle(lift)} is now calibrated to you! Each rated set sharpens it.`)
+    : 'Saved.';
   renderCurSet(); renderTiles(); if (isView('history')) renderHistory(); if (isView('lifts')) renderLifts();
   nextRate(true);
 }

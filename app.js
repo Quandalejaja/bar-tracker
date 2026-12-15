@@ -24,7 +24,7 @@ const NAME_DEFAULTS = [
   ['overhead', 0.19, 0.0130], ['press', 0.19, 0.0130],
 ];
 function liftDefaults(name) {
-  const n = name.toLowerCase(), hit = NAME_DEFAULTS.find(([key]) => n.includes(key));
+  const n = String(name || '').toLowerCase(), hit = NAME_DEFAULTS.find(([key]) => n.includes(key));
   return { mvt: hit ? hit[1] : 0.30, k: hit ? hit[2] : 0.0137, d: 0.035, cal: false };
 }
 
@@ -575,7 +575,7 @@ class DemoLink {
  *  Boot up / boot down: mecha HUD animation + synthesized sound on connect / disconnect
  *  (Web Audio, no sound files). Tap the overlay to skip. Off switch in the Tracker tab.
  * ===================================================================== */
-const APP_VERSION = '3.18';
+const APP_VERSION = '3.22';
 const FX = { ctx: null, timer: null, quiet: false, userConnect: false };
 const fxOn = () => S.settings.bootFx !== false;
 function audio() {                                     // must first be created inside a tap (iOS rule)
@@ -691,24 +691,43 @@ async function handleMsg(m) {
       $('liveState').classList.toggle('on', !!m.s);
       break;
     case 'rep': {
+      const raw = m; m = cleanRep(raw);
+      if (!m) { if (fin(raw.id)) S.maxSeen = Math.max(S.maxSeen, raw.id); break; }   // unusable record: skip it
       const isNew = await storeRep(m);
       if (m.id > S.maxSeen + 1 && S.maxSeen > 0 && !S.syncing && !m.demo) requestSync();   // missed one: catch up
       S.maxSeen = Math.max(S.maxSeen, m.id);
-      if (isNew && !S.syncing) { S.currentSet = { boot: m.boot, set: m.set, demo: !!m.demo }; renderCurSet(); renderTiles(m); }
+      if (isNew && !S.syncing) { S.currentSet = { boot: m.boot, set: m.set, demo: !!m.demo }; renderCurSet(); renderTiles(m); $('ignNote').textContent = ''; }
       uxOnRep(m, isNew);
       if (isView('history') && !S.syncing) renderHistory();
       break;
     }
     case 'del': {
+      if (!fin(m.boot) || !fin(m.of)) break;
       const k = (S.link instanceof DemoLink ? 'demo-' : '') + m.boot + '-' + m.of;
-      S.reps.delete(k); await DB.del('reps', k);
-      S.maxSeen = Math.max(S.maxSeen, m.id);
+      S.reps.delete(k); repsChanged(); await DB.del('reps', k);
+      if (fin(m.id)) S.maxSeen = Math.max(S.maxSeen, m.id);
       renderCurSet(); renderTiles();
       break;
     }
+    case 'upd': {                                     // fw 3.14: hindsight re-measured a rep -> better numbers for it
+      if (!fin(m.boot) || !fin(m.of)) break;
+      const k = (S.link instanceof DemoLink ? 'demo-' : '') + m.boot + '-' + m.of;
+      const old = S.reps.get(k);
+      const gap = fin(m.id) && m.id > S.maxSeen + 1 && S.maxSeen > 0;
+      if (fin(m.id)) S.maxSeen = Math.max(S.maxSeen, m.id);
+      if (gap && !S.syncing && real()) requestSync();  // missed something (the rep itself?): catch up from the log
+      if (!old) break;                                 // not here (yet): the sync brings the rep and this correction again
+      const r = cleanRep({ ...old, mcv: m.mcv, mpv: m.mpv, pv: m.pv, rom: m.rom, cd: m.cd, ed: m.ed, rpe: m.rpe, vl: m.vl, tr: m.tr, fix: 1 });
+      if (!r) break;                                   // bad numbers: keep the original
+      r.key = k;
+      S.reps.set(k, r); repsChanged(); await DB.put('reps', r);
+      if (!S.syncing) { renderCurSet(); renderTiles(); if (isView('history')) renderHistory(); }
+      break;
+    }
     case 'ign':
+      m.why = String(m.why || 'movement').slice(0, 160);
       $('ignNote').textContent = 'ignored: ' + m.why;
-      S.ignLog = [{ ts: Date.now(), why: m.why, rom: m.rom, pv: m.pv, spin: m.spin }, ...(S.ignLog || [])].slice(0, 30);
+      S.ignLog = [{ ts: Date.now(), why: m.why, rom: fin(m.rom) ? m.rom : 0, pv: fin(m.pv) ? m.pv : 0, spin: fin(m.spin) ? m.spin : 0 }, ...(S.ignLog || [])].slice(0, 30);
       DB.put('kv', { k: 'ignlog', v: S.ignLog });
       if (isView('device')) renderDevice();
       clearTimeout(S.ignT); S.ignT = setTimeout(() => ($('ignNote').textContent = ''), 6000);
@@ -721,6 +740,8 @@ async function handleMsg(m) {
       break;
     case 'syncdone':
       S.syncing = false;
+      if (!fin(m.last) || m.last < 0) m.last = 0;
+      if (!fin(m.n)) m.n = 0;
       if (!(S.link instanceof DemoLink)) {
         S.settings.cursor = Math.max(S.settings.cursor || 0, m.last);
         await saveSettings();
@@ -733,6 +754,32 @@ async function handleMsg(m) {
   }
 }
 
+// Every rep that enters the app (live, sync, backup restore, stored data) is checked here first (3.21). One bad record
+// -- a flash line damaged by a power cut, a future firmware, a hand-edited backup -- used to break History, rating and
+// export for good. Unusable reps (no id / speed / ROM) are dropped; missing details are filled in.
+const fin = (x) => typeof x === 'number' && Number.isFinite(x);
+function cleanRep(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+  if (!fin(m.id) || m.id < 0 || !fin(m.boot) || m.boot < 0 || !(fin(m.mcv) && m.mcv > 0 && m.mcv < 5) || !(fin(m.rom) && m.rom > 0 && m.rom < 3)) return null;
+  const r = { ...m };
+  r.id = Math.round(r.id); r.boot = Math.round(r.boot);
+  r.ses = fin(r.ses) ? Math.round(r.ses) : 0; r.set = fin(r.set) ? Math.round(r.set) : 0;
+  r.n = fin(r.n) && r.n >= 1 ? Math.round(r.n) : 1;
+  r.lift = typeof r.lift === 'string' && r.lift.trim() ? r.lift.slice(0, 24) : 'squat';
+  for (const k of ['load', 'e1rm', 'ts', 'up', 'vl', 'ed', 'rpe']) if (!(fin(r[k]) && r[k] >= 0)) r[k] = 0;
+  if (!(fin(r.mpv) && r.mpv > 0)) r.mpv = r.mcv;
+  if (!(fin(r.pv) && r.pv > 0)) r.pv = r.mcv;
+  if (!(fin(r.cd) && r.cd > 0)) r.cd = r.rom / r.mcv;
+  const d = r.tr && Array.isArray(r.tr.d) ? r.tr.d.filter((k) => Array.isArray(k) && k.length >= 4 && fin(k[0]) && fin(k[1]) && fin(k[2]) && fin(k[3])) : [];
+  const idx = (x) => (fin(x) ? Math.min(Math.max(0, Math.round(x)), d.length - 1) : 0);
+  r.tr = d.length >= 2 ? { b: idx(r.tr.b), p: idx(r.tr.p), d }
+                       : { b: 0, p: 1, d: [[0, 0, 0, 0], [Math.max(1, Math.round(r.cd * 1000)), Math.round(r.rom * 1000), 0, 0]] };   // no path: a straight line
+  if (r.liftEdit != null && !(typeof r.liftEdit === 'string' && r.liftEdit.trim())) delete r.liftEdit;
+  if (r.loadEdit != null && !(fin(r.loadEdit) && r.loadEdit > 0)) delete r.loadEdit;
+  if (r.actualRpe != null && !(fin(r.actualRpe) && r.actualRpe >= 5 && r.actualRpe <= 10)) delete r.actualRpe;
+  return r;
+}
+
 async function storeRep(r) {
   const key = repKey(r);
   const old = S.reps.get(key);
@@ -740,7 +787,7 @@ async function storeRep(r) {
     r.ts = Math.round(Date.now() / 1000 - (S.status.up - r.up) / 1000);
   const rec = { ...r, key };
   if (old) for (const f of ['actualRpe', 'liftEdit', 'loadEdit']) if (old[f] != null) rec[f] = old[f];   // keep your edits
-  S.reps.set(key, rec);
+  S.reps.set(key, rec); repsChanged();
   await DB.put('reps', rec);
   return !old;
 }
@@ -800,7 +847,7 @@ async function connect(demo) {
 
 async function dropDemoData() {
   let n = 0;
-  for (const [k, r] of S.reps) if (r.demo) { S.reps.delete(k); await DB.del('reps', k); n++; }
+  for (const [k, r] of S.reps) if (r.demo) { S.reps.delete(k); repsChanged(); await DB.del('reps', k); n++; }
   if (n) renderHistory();
 }
 
@@ -819,8 +866,22 @@ function renderTop() {
   $('flashText').textContent = s && st === 'on' ? `flash ${Math.round((s.fsU / s.fsT) * 100)}% · ${Math.max(0, s.last - s.acked)} unsynced` : '';
 }
 
+// All reps of one set, oldest first. Indexed once per task (History calls this for every rep: was O(N^2), ~0.2 s
+// per render at 6000 reps on a PC). Like SESC, the index is dropped at the end of the current task, so a rep
+// stored or deleted afterwards is always seen. Returns a copy: callers may sort / mutate it.
+let SETC = null;
+function repsChanged() { SETC = null; SESC = null; }   // call after any S.reps.set / delete / clear
 function setReps(boot, set, demo) {
-  return [...S.reps.values()].filter((r) => r.boot === boot && r.set === set && !!r.demo === !!demo).sort((a, b) => a.id - b.id);
+  if (!SETC) {
+    SETC = new Map(); queueMicrotask(() => { SETC = null; });
+    for (const r of S.reps.values()) {
+      const k = r.boot + '|' + r.set + '|' + (r.demo ? 1 : 0);
+      let a = SETC.get(k); if (!a) SETC.set(k, (a = []));
+      a.push(r);
+    }
+    for (const a of SETC.values()) a.sort((x, y) => x.id - y.id);
+  }
+  return (SETC.get(boot + '|' + set + '|' + (demo ? 1 : 0)) || []).slice();
 }
 
 function renderTiles() {
@@ -1355,7 +1416,7 @@ function wire() {
   $('btnClearIgn').onclick = async () => { S.ignLog = []; await DB.put('kv', { k: 'ignlog', v: [] }); renderIgnored(); };
   $('btnWipeApp').onclick = async () => {
     if (!confirm('Delete every workout stored on this phone? (The tracker\'s own log is not touched.)')) return;
-    await DB.clear('reps'); S.reps.clear(); S.settings.cursor = 0; await saveSettings(); renderHistory(); renderDevice(); renderCurSet();
+    await DB.clear('reps'); S.reps.clear(); repsChanged(); S.settings.cursor = 0; await saveSettings(); renderHistory(); renderDevice(); renderCurSet();
   };
   $('btnSetup').onclick = startWizard;
   $('wizBack').onclick = () => wizAction('back');
@@ -1404,7 +1465,7 @@ function wire() {
   };
   $('edDelete').onclick = async () => {
     if (!confirm('Delete this rep from the phone?')) return;
-    S.reps.delete(P.r.key); await DB.del('reps', P.r.key);
+    S.reps.delete(P.r.key); repsChanged(); await DB.del('reps', P.r.key);
     P.keys.splice(P.i, 1); P.i = Math.min(P.i, P.keys.length - 1);
     renderCurSet(); renderHistory(); renderTiles();
     if (P.keys.length) loadPlayerRep(); else closePlayer();
@@ -1748,7 +1809,7 @@ async function restoreFrom(file) {
   if (!confirm(`Restore this backup from ${new Date(data.created).toLocaleDateString()}?\n\n- ${data.reps.length} reps (added to what's here)\n- Lift settings${lifts.length ? ' + calibration (' + lifts.join(', ') + ')' : ''} (replace the current ones)`)) return;
   S.settings = { ...S.settings, ...data.settings, onboarded: true };
   for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
-  for (const r of data.reps) { if (!r || !r.key) continue; S.reps.set(r.key, r); await DB.put('reps', r); }
+  for (const x of data.reps) { const r = cleanRep(x); if (!r || !x.key) continue; r.key = repKey(r); S.reps.set(r.key, r); repsChanged(); await DB.put('reps', r); }
   S.manualLog = data.manualLog || S.manualLog; await saveManual();
   await saveSettings(); sendLift();
   renderLiftSelects(); renderLifts(); renderHistory(); renderCurSet(); renderTiles(); renderBackup(); applyUnitUi();
@@ -1766,7 +1827,7 @@ async function init() {
   const st = await DB.get('kv', 'settings');
   if (st && st.v) S.settings = { ...S.settings, ...st.v };
   for (const d of DEFAULT_LIFTS) if (!S.settings.lifts.some((l) => l.name === d.name)) S.settings.lifts.push({ ...d });
-  for (const r of await DB.all('reps')) S.reps.set(r.key, r);
+  for (const x of await DB.all('reps')) { const r = cleanRep(x); if (r && x.key) { r.key = x.key; S.reps.set(r.key, r); } } repsChanged();
   const ig = await DB.get('kv', 'ignlog'); S.ignLog = (ig && ig.v) || [];
   const ml = await DB.get('kv', 'manuallog'); S.manualLog = (ml && ml.v) || [];
   wire(); renderLiftSelects(); renderTop(); renderTiles();
